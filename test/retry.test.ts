@@ -97,6 +97,21 @@ describe('withRetry', () => {
     expect(slept).toEqual([5_000]);
   });
 
+  it('does not sit out a long Retry-After inside an open request', async () => {
+    const { slept, sleep } = fakeSleep();
+    const operation = vi.fn(async () => {
+      throw new MessagingError('come back later', {
+        code: 'rate_limited',
+        retryable: true,
+        retryAfterMs: 60_000,
+      });
+    });
+
+    await expect(withRetry(operation, options({ sleep }))).rejects.toMatchObject({ retryable: true });
+    expect(operation).toHaveBeenCalledTimes(1);
+    expect(slept).toEqual([]);
+  });
+
   it('reports each retry to the caller for logging', async () => {
     const { sleep } = fakeSleep();
     const onRetry = vi.fn();

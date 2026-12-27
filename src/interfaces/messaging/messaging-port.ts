@@ -36,6 +36,7 @@ export type OutboundMessage = {
 export type MessagingFailureCode =
   | 'invalid_number'
   | 'not_on_whatsapp'
+  | 'recipient_not_opted_in'
   | 'template_rejected'
   | 'authentication'
   | 'rate_limited'

@@ -9,6 +9,7 @@
 
 import { randomUUID } from 'node:crypto';
 
+import { applyDeliveryReport } from '../../core/delivery.js';
 import type { CallRecovery, Customer } from '../../core/types.js';
 import {
   RecoveryIdConflictError,
@@ -48,6 +49,11 @@ export class InMemoryPersistence implements PersistencePort {
       this.customersByPhone.set(input.phone, created);
       return { ...created };
     },
+
+    findById: async (id: string): Promise<Customer | null> => {
+      const customer = [...this.customersByPhone.values()].find((entry) => entry.id === id);
+      return customer ? { ...customer } : null;
+    },
   };
 
   readonly recoveries: CallRecoveryRepo = {
@@ -78,6 +84,14 @@ export class InMemoryPersistence implements PersistencePort {
         partialOrder: input.partialOrder,
         createdAt: input.createdAt,
         notifiedAt: null,
+        callEndedAt: input.callEndedAt,
+        failureCode: null,
+        attempts: 0,
+        nextAttemptAt: null,
+        lockedUntil: input.lockedUntil,
+        ownerAlert: null,
+        deliveryStatus: null,
+        deliveryUpdatedAt: null,
       };
 
       this.recoveriesById.set(recovery.recoveryId, recovery);
@@ -85,18 +99,86 @@ export class InMemoryPersistence implements PersistencePort {
       return { created: true, recovery: { ...recovery } };
     },
 
-    markNotified: async (recoveryId: string, notifiedAt: string): Promise<void> => {
+    claim: async (recoveryId, { now, lockedUntil }) => {
       const recovery = this.recoveriesById.get(recoveryId);
-      if (!recovery) throw new Error(`Unknown recovery id: ${recoveryId}`);
-      this.recoveriesById.set(recoveryId, { ...recovery, status: 'notified', notifiedAt });
+      if (!recovery || !owesMessage(recovery) || isLocked(recovery, now)) return null;
+      return { ...this.update(recoveryId, { lockedUntil }) };
     },
 
-    markClosed: async (recoveryId: string): Promise<void> => {
+    listDue: async (now, limit) =>
+      [...this.recoveriesById.values()]
+        .filter(
+          (recovery) =>
+            owesMessage(recovery) &&
+            !isLocked(recovery, now) &&
+            (recovery.nextAttemptAt === null || recovery.nextAttemptAt <= now),
+        )
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .slice(0, limit)
+        .map((recovery) => recovery.recoveryId),
+
+    markNotified: async (recoveryId, notifiedAt) => {
+      const recovery = this.require(recoveryId);
+      if (recovery.status !== 'pending') return;
+      this.update(recoveryId, {
+        status: 'notified',
+        notifiedAt,
+        attempts: recovery.attempts + 1,
+        failureCode: null,
+        nextAttemptAt: null,
+        lockedUntil: null,
+      });
+    },
+
+    recordAttemptFailure: async (recoveryId, { failureCode, nextAttemptAt }) => {
+      const recovery = this.require(recoveryId);
+      if (recovery.status !== 'pending') return;
+      this.update(recoveryId, {
+        attempts: recovery.attempts + 1,
+        failureCode,
+        nextAttemptAt,
+        lockedUntil: null,
+      });
+    },
+
+    markUndeliverable: async (recoveryId, { failureCode, lockedUntil }) => {
+      this.update(recoveryId, {
+        status: 'closed',
+        failureCode,
+        ownerAlert: 'due',
+        nextAttemptAt: null,
+        lockedUntil,
+      });
+    },
+
+    recordOwnerAlert: async (recoveryId, input) => {
+      this.update(recoveryId, {
+        ownerAlert: input.state,
+        nextAttemptAt: input.state === 'due' ? input.nextAttemptAt : null,
+        lockedUntil: null,
+      });
+    },
+
+    applyDelivery: async (recoveryId, report) => {
       const recovery = this.recoveriesById.get(recoveryId);
-      if (!recovery) throw new Error(`Unknown recovery id: ${recoveryId}`);
-      this.recoveriesById.set(recoveryId, { ...recovery, status: 'closed' });
+      if (!recovery) return null;
+      const transition = applyDeliveryReport(recovery, report);
+      if (transition) this.update(recoveryId, transition.recovery);
+      return { transition };
     },
   };
+
+  private require(recoveryId: string): CallRecovery {
+    const recovery = this.recoveriesById.get(recoveryId);
+    if (!recovery) throw new Error(`Unknown recovery id: ${recoveryId}`);
+    return recovery;
+  }
+
+  private update(recoveryId: string, changes: Partial<CallRecovery>): CallRecovery {
+    const updated = { ...this.require(recoveryId), ...changes };
+    this.recoveriesById.set(recoveryId, updated);
+    return updated;
+  }
 
   /** Test/debug helper — not part of the port. */
   listRecoveries(): CallRecovery[] {
@@ -107,4 +189,12 @@ export class InMemoryPersistence implements PersistencePort {
   listCustomers(): Customer[] {
     return [...this.customersByPhone.values()].map((customer) => ({ ...customer }));
   }
+}
+
+function owesMessage(recovery: CallRecovery): boolean {
+  return recovery.status === 'pending' || recovery.ownerAlert === 'due';
+}
+
+function isLocked(recovery: CallRecovery, now: string): boolean {
+  return recovery.lockedUntil !== null && recovery.lockedUntil > now;
 }

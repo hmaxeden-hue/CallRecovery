@@ -41,6 +41,8 @@ describe('hasPartialOrder', () => {
     expect(hasPartialOrder({})).toBe(false);
     expect(hasPartialOrder([])).toBe(false);
     expect(hasPartialOrder('   ')).toBe(false);
+    // What an extraction schema returns when the caller said nothing.
+    expect(hasPartialOrder({ items: [], note: '', day: null, express: false, total: 0 })).toBe(false);
   });
 });
 

@@ -147,12 +147,60 @@ describe('request shape', () => {
   });
 });
 
+describe('status callback', () => {
+  it('asks for reports that carry the recovery and the channel', async () => {
+    const fetch = vi.fn<FetchLike>().mockImplementation(async () => ok());
+    const twilio = createTwilioMessaging(config, {
+      fetch,
+      statusCallbackUrl: 'https://demo.test/webhooks/twilio/status',
+    });
+
+    await twilio.sendToCustomer(message);
+    await twilio.sendToOwner(message);
+
+    const urls = fetch.mock.calls.map(([, init]) =>
+      new URLSearchParams(init.body as string).get('StatusCallback'),
+    );
+    expect(urls).toEqual([
+      'https://demo.test/webhooks/twilio/status?ref=R-7F3K&channel=customer',
+      'https://demo.test/webhooks/twilio/status?ref=R-7F3K&channel=owner',
+    ]);
+  });
+
+  it('is left out without a public address', async () => {
+    const fetch = vi.fn<FetchLike>().mockResolvedValue(ok());
+    await createTwilioMessaging(config, { fetch }).sendToCustomer(message);
+    expect(new URLSearchParams(fetch.mock.calls[0]![1].body as string).has('StatusCallback')).toBe(
+      false,
+    );
+  });
+});
+
+describe('sandbox mode', () => {
+  it('sends the rendered text instead of a template', async () => {
+    const fetch = vi.fn<FetchLike>().mockResolvedValue(ok());
+    const twilio = createTwilioMessaging(
+      { ...config, contentSids: {}, sandboxFreeform: true },
+      { fetch },
+    );
+
+    await twilio.sendToCustomer(message);
+
+    const form = new URLSearchParams(fetch.mock.calls[0]![1].body as string);
+    expect(form.get('Body')).toBe(message.body);
+    expect(form.has('ContentSid')).toBe(false);
+    expect(form.has('ContentVariables')).toBe(false);
+  });
+});
+
 describe('error classification', () => {
   const cases: Array<[number, number | undefined, string, boolean]> = [
     // status, Twilio code, expected failure code, retryable
     [400, 21211, 'invalid_number', false],
     [400, 21614, 'invalid_number', false],
     [400, 63003, 'not_on_whatsapp', false],
+    [400, 63015, 'recipient_not_opted_in', false],
+    [400, 63024, 'not_on_whatsapp', false],
     [400, 63016, 'template_rejected', false],
     [400, 21654, 'template_rejected', false],
     [401, 20003, 'authentication', false],

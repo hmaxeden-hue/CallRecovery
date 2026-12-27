@@ -4,13 +4,12 @@
  *   POST https://api.twilio.com/2010-04-01/Accounts/{AccountSid}/Messages.json
  *   Basic auth, application/x-www-form-urlencoded, 201 Created on success.
  *
- * Business-initiated WhatsApp messages must be templates, so this always sends
- * ContentSid + ContentVariables — never the free-form Body. The rendered text
- * travels along in OutboundMessage.body for logging only.
+ * Business-initiated WhatsApp messages must be templates, so this sends
+ * ContentSid + ContentVariables and never the free-form Body. The one exception
+ * is sandbox mode, see `sandboxFreeform`.
  *
  * A 201 means Twilio accepted the message, not that it reached the customer.
- * Delivery confirmation arrives via StatusCallback, which is deliberately not
- * part of this phase.
+ * Whether it did arrives later at `statusCallbackUrl`.
  */
 
 import type { TemplateKey } from '../../core/messages.js';
@@ -21,10 +20,21 @@ import {
   WhatsappHttpMessaging,
   parseRetryAfter,
   type FetchLike,
+  type MessageChannel,
   type ProviderRequest,
 } from './whatsapp-http.js';
 
 export const TWILIO_API_BASE = 'https://api.twilio.com/2010-04-01';
+
+/** Where Twilio posts delivery reports, relative to PUBLIC_BASE_URL. */
+export const TWILIO_STATUS_PATH = '/webhooks/twilio/status';
+
+/**
+ * Twilio's shared sandbox sender. It only reaches people who texted it a join
+ * code, which is what makes it safe to allow free-form text for it — and only
+ * for it (enforced in config.ts).
+ */
+export const TWILIO_SANDBOX_NUMBER = '+14155238886';
 
 export type TwilioConfig = {
   accountSid: string;
@@ -32,7 +42,12 @@ export type TwilioConfig = {
   /** WhatsApp-enabled sender in E.164, without the "whatsapp:" prefix. */
   whatsappFrom: string;
   /** Approved Content SIDs (HX…), one per domain template key. */
-  contentSids: Record<TemplateKey, string>;
+  contentSids: Partial<Record<TemplateKey, string>>;
+  /**
+   * Testing only: send the rendered text as free-form Body, because the sandbox
+   * does not know our templates.
+   */
+  sandboxFreeform?: boolean;
 };
 
 export type TwilioMessagingOptions = {
@@ -40,6 +55,8 @@ export type TwilioMessagingOptions = {
   retry?: Partial<RetryOptions>;
   timeoutMs?: number;
   logger?: Logger;
+  /** Public URL of our status route. Without it no delivery reports arrive. */
+  statusCallbackUrl?: string;
   /** Overridable for tests; defaults to Twilio's public API. */
   apiBase?: string;
 };
@@ -58,9 +75,18 @@ const TWILIO_ERROR_CODES: Record<number, { code: MessagingFailureCode; retryable
   21614: { code: 'invalid_number', retryable: false }, // 'To' is not a valid mobile number
   21654: { code: 'template_rejected', retryable: false }, // ContentSid required
   63003: { code: 'not_on_whatsapp', retryable: false }, // channel could not find 'To' address
+  63015: { code: 'recipient_not_opted_in', retryable: false }, // recipient has not joined the sandbox
   63016: { code: 'template_rejected', retryable: false }, // freeform outside window, template needed
   63018: { code: 'rate_limited', retryable: true }, // channel rate limit
+  63024: { code: 'not_on_whatsapp', retryable: false }, // invalid message recipient
+  63027: { code: 'template_rejected', retryable: false }, // template missing in this language
+  63049: { code: 'recipient_not_opted_in', retryable: false }, // Meta withheld a marketing template
 };
+
+/** Translates the ErrorCode of a delivery report. */
+export function twilioFailureCode(errorCode: string | null): MessagingFailureCode {
+  return TWILIO_ERROR_CODES[Number(errorCode)]?.code ?? 'unknown';
+}
 
 type TwilioErrorBody = { code?: number; message?: string; more_info?: string };
 
@@ -128,22 +154,17 @@ export function createTwilioMessaging(
   const apiBase = options.apiBase ?? TWILIO_API_BASE;
   const authorization = `Basic ${Buffer.from(`${config.accountSid}:${config.authToken}`).toString('base64')}`;
 
-  const buildRequest = (message: OutboundMessage): ProviderRequest => {
-    const contentSid = config.contentSids[message.template.key];
-    if (!contentSid) {
-      // Configuration gap, not a provider fault — retrying cannot fix it.
-      throw new MessagingError(
-        `No Twilio Content SID configured for template "${message.template.key}"`,
-        { code: 'template_rejected', retryable: false },
-      );
-    }
-
+  const buildRequest = (message: OutboundMessage, channel: MessageChannel): ProviderRequest => {
     const form = new URLSearchParams({
       To: whatsappAddress(message.toPhone),
       From: whatsappAddress(config.whatsappFrom),
-      ContentSid: contentSid,
-      ContentVariables: toContentVariables(message.template.variables),
+      ...contentFields(message),
     });
+
+    if (options.statusCallbackUrl) {
+      const query = new URLSearchParams({ ref: message.recoveryId, channel });
+      form.set('StatusCallback', `${options.statusCallbackUrl}?${query}`);
+    }
 
     return {
       url: `${apiBase}/Accounts/${config.accountSid}/Messages.json`,
@@ -156,12 +177,34 @@ export function createTwilioMessaging(
     };
   };
 
+  const contentFields = (message: OutboundMessage): Record<string, string> => {
+    if (config.sandboxFreeform) return { Body: message.body };
+
+    const contentSid = config.contentSids[message.template.key];
+    if (!contentSid) {
+      // Configuration gap, not a provider fault — retrying cannot fix it.
+      throw new MessagingError(
+        `No Twilio Content SID configured for template "${message.template.key}"`,
+        { code: 'template_rejected', retryable: false },
+      );
+    }
+
+    return {
+      ContentSid: contentSid,
+      ContentVariables: toContentVariables(message.template.variables),
+    };
+  };
+
   return new WhatsappHttpMessaging({
     providerName: 'twilio',
     buildRequest,
     interpretFailure: interpretTwilioFailure,
     ...(options.fetch ? { fetch: options.fetch } : {}),
-    ...(options.retry ? { retry: options.retry } : {}),
+    // The sandbox takes one message every three seconds, and every call sends two.
+    retry: {
+      ...(config.sandboxFreeform ? { baseDelayMs: 6_000, maxDelayMs: 6_000 } : {}),
+      ...options.retry,
+    },
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });

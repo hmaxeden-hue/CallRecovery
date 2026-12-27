@@ -56,6 +56,7 @@ const vapiWebhookSchema = z.object({
         successEvaluation: z.unknown().optional(),
       })
       .optional(),
+    artifact: z.object({ structuredOutputs: z.unknown().optional() }).optional(),
   }),
 });
 
@@ -79,9 +80,42 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 /**
+ * Vapi's current way to deliver extracted data: `artifact.structuredOutputs`,
+ * keyed by output id, each `{ name, result }`. (`analysis.structuredData` is the
+ * legacy equivalent and stays supported.) Both are folded into one record.
+ *
+ * An object result is taken apart into its fields. A scalar result counts only
+ * under a control name: Vapi's ready-made outputs such as "Call Summary" are
+ * plain text about the call, and must not be mistaken for order content.
+ */
+export function collectStructuredData(message: {
+  analysis?: { structuredData?: unknown } | undefined;
+  artifact?: { structuredOutputs?: unknown } | undefined;
+}): unknown {
+  const legacy = message.analysis?.structuredData;
+  const outputs = asRecord(message.artifact?.structuredOutputs);
+  if (!outputs) return legacy;
+
+  const collected: Record<string, unknown> = {};
+  for (const output of Object.values(outputs)) {
+    const { name, result } = asRecord(output) ?? {};
+    if (result === null || result === undefined) continue; // extraction failed
+
+    const fields = asRecord(result);
+    if (fields) Object.assign(collected, fields);
+    else if (typeof name === 'string' && (Array.isArray(result) || CONTROL_KEYS.has(name))) {
+      collected[name] = result;
+    }
+  }
+
+  if (Object.keys(collected).length === 0) return legacy;
+  return { ...asRecord(legacy), ...collected };
+}
+
+/**
  * Did the agent close a complete order?
  *
- * Read from `analysis.structuredData.orderCompleted`, with the agent's
+ * Read from `orderCompleted` in the structured data, with the agent's
  * successEvaluation as a fallback. The default is `false` on purpose: an
  * unnecessary follow-up message costs a friendly WhatsApp, a missed one costs
  * the order. Named and exported so the heuristic can be tested and changed in
@@ -120,8 +154,11 @@ export function extractPartialOrder(structuredData: unknown): unknown {
   return Object.fromEntries(entries);
 }
 
-function deriveCallerName(message: z.infer<typeof vapiWebhookSchema>['message']): string | undefined {
-  const structured = asRecord(asRecord(message.analysis)?.['structuredData']);
+function deriveCallerName(
+  message: z.infer<typeof vapiWebhookSchema>['message'],
+  structuredData: unknown,
+): string | undefined {
+  const structured = asRecord(structuredData);
   for (const key of ['callerName', 'customerName', 'name']) {
     const value = structured?.[key];
     if (typeof value === 'string' && value.trim() !== '') return value.trim();
@@ -162,11 +199,10 @@ export function mapVapiWebhook(payload: unknown): VapiMappingResult {
     return { status: 'invalid', problems };
   }
 
-  const callerName = deriveCallerName(message);
+  const structuredData = collectStructuredData(message);
+  const callerName = deriveCallerName(message, structuredData);
   const partialOrder =
-    message.analysis?.structuredData === undefined
-      ? undefined
-      : extractPartialOrder(message.analysis.structuredData);
+    structuredData === undefined ? undefined : extractPartialOrder(structuredData);
 
   return {
     status: 'mapped',
@@ -177,7 +213,7 @@ export function mapVapiWebhook(payload: unknown): VapiMappingResult {
       startedAt,
       endedAt,
       endedReason: message.endedReason ?? 'unknown',
-      orderCompleted: deriveOrderCompleted(message.analysis),
+      orderCompleted: deriveOrderCompleted({ ...message.analysis, structuredData }),
       ...(callerName ? { callerName } : {}),
       ...(partialOrder !== undefined ? { partialOrder } : {}),
     },

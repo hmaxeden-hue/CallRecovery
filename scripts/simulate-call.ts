@@ -29,6 +29,8 @@ function describe(result: HandleResult): string {
       return `übersprungen (${result.decision.action === 'skip' ? result.decision.skipReason : '-'})`;
     case 'duplicate':
       return `Duplikat — ${result.recoveryId} steht bereits auf "${result.status}", kein erneuter Versand`;
+    case 'in_progress':
+      return `${result.recoveryId} wird gerade verarbeitet, kein zweiter Versand`;
     case 'notified':
       return (
         `benachrichtigt — ${result.recoveryId} (${result.reason})` +

@@ -13,7 +13,7 @@ import type { Logger } from './core/types.js';
 import { createConsoleLogger } from './logger.js';
 import type { MessagingAdapter } from './interfaces/messaging/messaging-port.js';
 import { StubMessaging } from './interfaces/messaging/stub-messaging.js';
-import { createTwilioMessaging } from './interfaces/messaging/twilio-messaging.js';
+import { TWILIO_STATUS_PATH, createTwilioMessaging } from './interfaces/messaging/twilio-messaging.js';
 import { SqlitePersistence } from './interfaces/persistence/sqlite-persistence.js';
 
 export type App = {
@@ -33,7 +33,18 @@ function createMessaging(config: AppConfig, logger: Logger): MessagingAdapter {
       // config.twilio is guaranteed present by the conditional env validation;
       // the check keeps that guarantee honest rather than asserting it away.
       if (!config.twilio) throw new Error('Twilio-Konfiguration fehlt trotz WHATSAPP_PROVIDER=twilio');
-      return createTwilioMessaging(config.twilio, { logger });
+      if (config.twilio.sandboxFreeform) {
+        logger.warn('twilio sandbox mode: free-form text, reaches joined test numbers only');
+      }
+      if (!config.publicBaseUrl) {
+        logger.warn('PUBLIC_BASE_URL is not set: failed deliveries will go unnoticed');
+      }
+      return createTwilioMessaging(config.twilio, {
+        logger,
+        ...(config.publicBaseUrl
+          ? { statusCallbackUrl: `${config.publicBaseUrl}${TWILIO_STATUS_PATH}` }
+          : {}),
+      });
     }
     case 'meta_cloud':
       // Failing loudly beats silently falling back to the stub and letting an

@@ -75,6 +75,7 @@ const REASON_LABELS: Record<RecoveryReason, string> = {
 const FAILURE_LABELS: Record<MessagingFailureCode, string> = {
   invalid_number: 'Ungültige Rufnummer',
   not_on_whatsapp: 'Nummer nicht bei WhatsApp registriert',
+  recipient_not_opted_in: 'Empfänger hat dem WhatsApp-Empfang nicht zugestimmt',
   template_rejected: 'Nachrichtenvorlage nicht freigegeben',
   authentication: 'Zugangsdaten abgelehnt',
   rate_limited: 'Versandlimit erreicht',

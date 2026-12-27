@@ -14,6 +14,8 @@ import { silentLogger, type Logger } from '../../core/types.js';
 import { MessagingError, type MessagingAdapter, type OutboundMessage } from './messaging-port.js';
 import { DEFAULT_RETRY, withRetry, type RetryOptions } from './retry.js';
 
+export type MessageChannel = 'customer' | 'owner';
+
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
 export type ProviderRequest = {
@@ -26,7 +28,7 @@ export type ProviderRequest = {
 export type WhatsappHttpDeps = {
   /** Human-readable provider name, used in logs and error messages. */
   providerName: string;
-  buildRequest: (message: OutboundMessage) => ProviderRequest;
+  buildRequest: (message: OutboundMessage, channel: MessageChannel) => ProviderRequest;
   /** Translates a non-OK response into a provider-neutral MessagingError. */
   interpretFailure: (input: {
     status: number;
@@ -89,7 +91,7 @@ export class WhatsappHttpMessaging implements MessagingAdapter {
     await this.send('owner', message);
   }
 
-  private async send(channel: 'customer' | 'owner', message: OutboundMessage): Promise<void> {
+  private async send(channel: MessageChannel, message: OutboundMessage): Promise<void> {
     const sanitized: OutboundMessage = {
       ...message,
       template: {
@@ -98,7 +100,7 @@ export class WhatsappHttpMessaging implements MessagingAdapter {
       },
     };
 
-    await withRetry(() => this.attempt(sanitized), {
+    await withRetry(() => this.attempt(sanitized, channel), {
       ...this.retry,
       onRetry: ({ attempt, delayMs, error }) => {
         this.logger.warn('whatsapp send retry', {
@@ -120,8 +122,8 @@ export class WhatsappHttpMessaging implements MessagingAdapter {
     });
   }
 
-  private async attempt(message: OutboundMessage): Promise<void> {
-    const request = this.deps.buildRequest(message);
+  private async attempt(message: OutboundMessage, channel: MessageChannel): Promise<void> {
+    const request = this.deps.buildRequest(message, channel);
 
     let response: Response;
     try {

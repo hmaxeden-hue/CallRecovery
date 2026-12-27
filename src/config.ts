@@ -12,7 +12,7 @@ import { z } from 'zod';
 
 import { normalizePhone } from './core/phone.js';
 import type { TemplateKey } from './core/messages.js';
-import type { TwilioConfig } from './interfaces/messaging/twilio-messaging.js';
+import { TWILIO_SANDBOX_NUMBER, type TwilioConfig } from './interfaces/messaging/twilio-messaging.js';
 
 const phoneSchema = z
   .string()
@@ -32,6 +32,26 @@ const timeZoneSchema = z
     }
   }, 'muss eine gültige IANA-Zeitzone sein (z. B. Europe/Zurich)');
 
+/** `KEY=` in a .env file means "not set", not "set to nothing". */
+const emptyAsUnset = (value: unknown) => (value === '' ? undefined : value);
+
+const publicBaseUrlSchema = z.preprocess(
+  emptyAsUnset,
+  z
+    .string()
+    .refine((value) => {
+      try {
+        const url = new URL(value);
+        // Only an origin: a path would silently break the signature check.
+        return url.protocol === 'https:' && url.pathname === '/' && !url.search && !url.username;
+      } catch {
+        return false;
+      }
+    }, 'muss eine https-Adresse ohne Pfad sein (z. B. https://recovery.example.ch)')
+    .transform((value) => new URL(value).origin)
+    .optional(),
+);
+
 const envSchema = z.object({
   VAPI_WEBHOOK_SECRET: z.string().min(1, 'darf nicht leer sein'),
   VAPI_SIGNATURE_MODE: z.enum(['shared_secret', 'hmac_sha256']).default('shared_secret'),
@@ -40,6 +60,7 @@ const envSchema = z.object({
   DATABASE_PATH: z.string().min(1).default('./data/recovery.sqlite'),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   TIMEZONE: timeZoneSchema.default('Europe/Zurich'),
+  PUBLIC_BASE_URL: publicBaseUrlSchema,
 });
 
 /** Content SIDs are template ids from the Twilio Content Template Builder. */
@@ -48,17 +69,24 @@ const contentSidSchema = z
   .min(1, 'darf nicht leer sein')
   .refine((value) => value.startsWith('HX'), 'muss eine Twilio Content SID sein (beginnt mit "HX")');
 
-const twilioEnvSchema = z.object({
+const twilioAccountSchema = z.object({
   TWILIO_ACCOUNT_SID: z
     .string()
     .min(1, 'darf nicht leer sein')
     .refine((value) => value.startsWith('AC'), 'muss mit "AC" beginnen'),
   TWILIO_AUTH_TOKEN: z.string().min(1, 'darf nicht leer sein'),
   TWILIO_WHATSAPP_FROM: phoneSchema,
+});
+
+const twilioTemplateSchema = z.object({
   TWILIO_CONTENT_SID_CUSTOMER_MISSED_CALL: contentSidSchema,
   TWILIO_CONTENT_SID_CUSTOMER_INCOMPLETE_ORDER: contentSidSchema,
   TWILIO_CONTENT_SID_OWNER_LOST_ORDER: contentSidSchema,
   TWILIO_CONTENT_SID_OWNER_UNDELIVERABLE: contentSidSchema,
+});
+
+const allowFreeformSchema = z.object({
+  TWILIO_ALLOW_FREEFORM: z.preprocess(emptyAsUnset, z.enum(['true', 'false']).default('false')),
 });
 
 export type WhatsappProvider = z.infer<typeof envSchema>['WHATSAPP_PROVIDER'];
@@ -73,6 +101,8 @@ export type AppConfig = {
   databasePath: string;
   port: number;
   timeZone: string;
+  /** Public https origin, no trailing slash. Needed for delivery reports. */
+  publicBaseUrl?: string;
   /** Present exactly when whatsappProvider is "twilio". */
   twilio?: TwilioConfig;
 };
@@ -92,19 +122,50 @@ function describeIssues(error: z.ZodError): string[] {
   });
 }
 
-function toTwilioConfig(parsed: z.infer<typeof twilioEnvSchema>): TwilioConfig {
-  const contentSids: Record<TemplateKey, string> = {
-    customer_missed_call: parsed.TWILIO_CONTENT_SID_CUSTOMER_MISSED_CALL,
-    customer_incomplete_order: parsed.TWILIO_CONTENT_SID_CUSTOMER_INCOMPLETE_ORDER,
-    owner_lost_order: parsed.TWILIO_CONTENT_SID_OWNER_LOST_ORDER,
-    owner_undeliverable: parsed.TWILIO_CONTENT_SID_OWNER_UNDELIVERABLE,
-  };
+/**
+ * Validates everything Twilio needs. Adds to `problems` instead of throwing, so
+ * the caller can report them together with the others.
+ */
+function loadTwilioConfig(env: NodeJS.ProcessEnv, problems: string[]): TwilioConfig | undefined {
+  const account = twilioAccountSchema.safeParse(env);
+  if (!account.success) problems.push(...describeIssues(account.error));
 
+  const freeform = allowFreeformSchema.safeParse(env);
+  if (!freeform.success) problems.push(...describeIssues(freeform.error));
+
+  if (freeform.success && freeform.data.TWILIO_ALLOW_FREEFORM === 'true') {
+    // Two independent locks. The sender check is the one that counts: a real
+    // sender can never run in this mode, whatever NODE_ENV says.
+    if (env['NODE_ENV'] === 'production') {
+      problems.push('TWILIO_ALLOW_FREEFORM: ist nur zum Testen und mit NODE_ENV=production gesperrt');
+    }
+    if (account.success && account.data.TWILIO_WHATSAPP_FROM !== TWILIO_SANDBOX_NUMBER) {
+      problems.push(
+        `TWILIO_ALLOW_FREEFORM: geht nur mit der Twilio-Sandbox (TWILIO_WHATSAPP_FROM=${TWILIO_SANDBOX_NUMBER})`,
+      );
+    }
+    if (!account.success) return undefined;
+    return { ...toAccount(account.data), contentSids: {}, sandboxFreeform: true };
+  }
+
+  const templates = twilioTemplateSchema.safeParse(env);
+  if (!templates.success) problems.push(...describeIssues(templates.error));
+  if (!account.success || !templates.success) return undefined;
+
+  const contentSids: Record<TemplateKey, string> = {
+    customer_missed_call: templates.data.TWILIO_CONTENT_SID_CUSTOMER_MISSED_CALL,
+    customer_incomplete_order: templates.data.TWILIO_CONTENT_SID_CUSTOMER_INCOMPLETE_ORDER,
+    owner_lost_order: templates.data.TWILIO_CONTENT_SID_OWNER_LOST_ORDER,
+    owner_undeliverable: templates.data.TWILIO_CONTENT_SID_OWNER_UNDELIVERABLE,
+  };
+  return { ...toAccount(account.data), contentSids };
+}
+
+function toAccount(parsed: z.infer<typeof twilioAccountSchema>) {
   return {
     accountSid: parsed.TWILIO_ACCOUNT_SID,
     authToken: parsed.TWILIO_AUTH_TOKEN,
     whatsappFrom: parsed.TWILIO_WHATSAPP_FROM,
-    contentSids,
   };
 }
 
@@ -116,8 +177,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   // every missing variable at once instead of discovering them one restart at
   // a time. `env` is read directly because base parsing may have failed.
   const wantsTwilio = (env['WHATSAPP_PROVIDER'] ?? 'stub') === 'twilio';
-  const twilio = wantsTwilio ? twilioEnvSchema.safeParse(env) : null;
-  if (twilio && !twilio.success) problems.push(...describeIssues(twilio.error));
+  const twilio = wantsTwilio ? loadTwilioConfig(env, problems) : undefined;
 
   if (problems.length > 0) throw new ConfigError(problems);
   if (!base.success) throw new ConfigError(['unbekannter Konfigurationsfehler']);
@@ -131,7 +191,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     databasePath: parsed.DATABASE_PATH,
     port: parsed.PORT,
     timeZone: parsed.TIMEZONE,
-    ...(twilio?.success ? { twilio: toTwilioConfig(twilio.data) } : {}),
+    ...(parsed.PUBLIC_BASE_URL ? { publicBaseUrl: parsed.PUBLIC_BASE_URL } : {}),
+    ...(twilio ? { twilio } : {}),
   };
 }
 

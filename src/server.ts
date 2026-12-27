@@ -3,11 +3,18 @@
  * listening. Everything domain-related already happened in app.ts.
  */
 
+import { pathToFileURL } from 'node:url';
+
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 
 import { createApp, type App } from './app.js';
+import { createTwilioStatusRoute } from './interfaces/intake/twilio-status-webhook.js';
 import { VAPI_WEBHOOK_PATH, createVapiWebhookRoute } from './interfaces/intake/vapi-webhook.js';
+import { TWILIO_STATUS_PATH } from './interfaces/messaging/twilio-messaging.js';
+import { startRetryLoop } from './retry-loop.js';
+
+const RETRY_INTERVAL_MS = 30_000;
 
 export function createHttpApp(app: App): Hono {
   const http = new Hono();
@@ -20,6 +27,19 @@ export function createHttpApp(app: App): Hono {
     VAPI_WEBHOOK_PATH,
     createVapiWebhookRoute({ service: app.service, config: app.config, logger: app.logger }),
   );
+
+  const { twilio, publicBaseUrl } = app.config;
+  if (twilio && publicBaseUrl) {
+    http.route(
+      TWILIO_STATUS_PATH,
+      createTwilioStatusRoute({
+        service: app.service,
+        authToken: twilio.authToken,
+        publicBaseUrl,
+        logger: app.logger,
+      }),
+    );
+  }
 
   return http;
 }
@@ -36,10 +56,19 @@ function main(): void {
     });
   });
 
+  const retryLoop = startRetryLoop(() => app.service.retryDue(), {
+    intervalMs: RETRY_INTERVAL_MS,
+    onError: (error) =>
+      app.logger.error('retry run failed', {
+        error: error instanceof Error ? error.message : String(error),
+      }),
+  });
+
   // Close the database explicitly so WAL files are checkpointed on shutdown.
   const shutdown = (signal: string) => {
     app.logger.info('shutting down', { signal });
-    server.close(() => {
+    server.close(async () => {
+      await retryLoop.stop();
       app.close();
       process.exit(0);
     });
@@ -50,6 +79,7 @@ function main(): void {
 }
 
 // Only start a server when executed directly, so tests can import createHttpApp.
-if (process.argv[1] && import.meta.url === `file://${process.argv[1]}`) {
+// pathToFileURL, because a folder name with a space is escaped in import.meta.url.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main();
 }

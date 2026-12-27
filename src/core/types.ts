@@ -36,6 +36,12 @@ export type RecoveryReason = 'missed_call' | 'incomplete_order';
 
 export type RecoveryStatus = 'pending' | 'notified' | 'resumed' | 'closed';
 
+/** What the provider last reported about the customer message. */
+export type DeliveryStatus = 'sent' | 'delivered' | 'read' | 'failed';
+
+/** Progress of the "please call back" alert. `failed` means we gave up. */
+export type OwnerAlertState = 'due' | 'sent' | 'failed';
+
 export type SkipReason = 'order_completed' | 'unusable_phone';
 
 /**
@@ -66,7 +72,23 @@ export type CallRecovery = {
   /** JSON string of the raw partial order, or null. */
   partialOrder: string | null;
   createdAt: string;
+  /** When the provider accepted the customer message — not when it arrived. */
   notifiedAt: string | null;
+  /** ISO timestamp of the call. Null for rows from before this was stored. */
+  callEndedAt: string | null;
+  /** Why the most recent customer message failed, or null. */
+  failureCode: MessagingFailureCode | null;
+  /** Customer send attempts so far. */
+  attempts: number;
+  /** Earliest time the background retry may pick this up. Null means now. */
+  nextAttemptAt: string | null;
+  /** Someone is working on this row until then. */
+  lockedUntil: string | null;
+  /** Null when the owner never needed a call-back alert. */
+  ownerAlert: OwnerAlertState | null;
+  /** Null until the first delivery report. */
+  deliveryStatus: DeliveryStatus | null;
+  deliveryUpdatedAt: string | null;
 };
 
 /**
@@ -79,6 +101,8 @@ export type CallRecovery = {
 export type HandleResult =
   | { outcome: 'skipped'; decision: RecoveryDecision }
   | { outcome: 'duplicate'; recoveryId: string; status: RecoveryStatus }
+  /** Another delivery of the same call is being processed right now. */
+  | { outcome: 'in_progress'; recoveryId: string }
   | {
       outcome: 'notified';
       recoveryId: string;
@@ -88,7 +112,7 @@ export type HandleResult =
       /** False when the customer was reached but the owner notification failed. */
       ownerNotified: boolean;
     }
-  /** Temporary failure: the recovery stays `pending` and a retry will finish it. */
+  /** Temporary failure: the recovery stays `pending` and `retryDue()` finishes it. */
   | { outcome: 'send_failed'; recoveryId: string; error: string }
   /**
    * Permanent failure: this customer cannot be reached on WhatsApp at all.
@@ -103,6 +127,15 @@ export type HandleResult =
       ownerNotified: boolean;
       error: string;
     };
+
+/** Result of processing one asynchronous delivery report. */
+export type DeliveryReportResult =
+  | { outcome: 'recorded'; status: DeliveryStatus }
+  /** The message failed after the provider had accepted it. */
+  | { outcome: 'undeliverable'; code: MessagingFailureCode; ownerNotified: boolean }
+  /** A repeat, or older than what we already know. */
+  | { outcome: 'stale' }
+  | { outcome: 'unknown_recovery' };
 
 /** Injected clock. Returns an ISO timestamp. */
 export type Clock = () => string;

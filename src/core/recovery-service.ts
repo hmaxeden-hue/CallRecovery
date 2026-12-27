@@ -20,6 +20,15 @@ import {
   ownerUndeliverableMessage,
   ownerUndeliverableTemplate,
 } from './messages.js';
+import {
+  LEASE_MS,
+  MAX_CUSTOMER_MESSAGE_AGE_MS,
+  MAX_OWNER_ALERT_AGE_MS,
+  OWNER_ALERT_RETRY_MS,
+  addMs,
+  isOlderThan,
+  retryDelayMs,
+} from './delivery.js';
 import { normalizePhone } from './phone.js';
 import {
   RecoveryIdConflictError,
@@ -34,6 +43,9 @@ import {
   silentLogger,
   type CallRecovery,
   type Clock,
+  type Customer,
+  type DeliveryReportResult,
+  type DeliveryStatus,
   type HandleResult,
   type IncomingCallEvent,
   type Logger,
@@ -44,6 +56,9 @@ import {
 
 /** How many fresh ids we try before giving up on a colliding recovery id. */
 const MAX_RECOVERY_ID_ATTEMPTS = 5;
+
+/** Upper bound per retry run, so one run after a long outage stays short. */
+const RETRY_BATCH_SIZE = 20;
 
 /**
  * Is there partial order data worth calling "incomplete order"?
@@ -56,9 +71,17 @@ const MAX_RECOVERY_ID_ATTEMPTS = 5;
 export function hasPartialOrder(partialOrder: unknown): boolean {
   if (partialOrder === undefined || partialOrder === null) return false;
   if (typeof partialOrder === 'string') return partialOrder.trim() !== '';
-  if (Array.isArray(partialOrder)) return partialOrder.length > 0;
-  if (typeof partialOrder === 'object') return Object.keys(partialOrder).length > 0;
+  if (typeof partialOrder === 'object') return Object.values(partialOrder).some(hasContent);
   return true;
+}
+
+/**
+ * Inside a container, `false` and `0` count as absent too: an extraction schema
+ * fills unmentioned fields with exactly those defaults, so
+ * `{ items: [], express: false }` is what "captured nothing" looks like.
+ */
+function hasContent(value: unknown): boolean {
+  return value !== false && value !== 0 && hasPartialOrder(value);
 }
 
 /** Named so the heuristic can be changed and tested in one place. */
@@ -121,11 +144,12 @@ export class RecoveryService {
     });
 
     const { recovery, isNew } = await this.createOrLoadRecovery(event, decision, customer.id);
+    if (isNew) return this.notify(recovery, customer, false);
 
     // Idempotency: a recovery that already reached the customer is done. One
     // still sitting in `pending` means the previous attempt failed before the
     // message went out, so a provider retry is our chance to finish the job.
-    if (!isNew && recovery.status !== 'pending') {
+    if (recovery.status !== 'pending') {
       this.logger.info('duplicate call event ignored', {
         callId: event.callId,
         recoveryId: recovery.recoveryId,
@@ -134,54 +158,167 @@ export class RecoveryService {
       return { outcome: 'duplicate', recoveryId: recovery.recoveryId, status: recovery.status };
     }
 
-    const retriedPending = !isNew;
+    // Pending can also mean "being sent this very moment", when the provider
+    // repeats a webhook we are slow to answer. Only the lease holder may send.
+    const claimed = await this.claim(recovery.recoveryId);
+    if (claimed?.status !== 'pending') {
+      return { outcome: 'in_progress', recoveryId: recovery.recoveryId };
+    }
+    return this.notify(claimed, customer, true);
+  }
 
-    const customerContext = { reason: recovery.reason, recoveryId: recovery.recoveryId };
+  /**
+   * Finishes whatever is still owed: customer messages that failed temporarily
+   * and owner alerts that did not get through. Meant to be called on a timer.
+   *
+   * Vapi sends the end-of-call report exactly once unless retries were switched
+   * on explicitly, so without this a provider hiccup would lose the call.
+   */
+  async retryDue(): Promise<number> {
+    const { recoveries, customers } = this.deps.persistence;
+    const dueIds = await recoveries.listDue(this.deps.now(), RETRY_BATCH_SIZE);
+    let processed = 0;
+
+    for (const recoveryId of dueIds) {
+      try {
+        const recovery = await this.claim(recoveryId);
+        if (!recovery) continue; // someone else got there first
+
+        const customer = await customers.findById(recovery.customerId);
+        if (!customer) throw new Error(`Customer ${recovery.customerId} not found`);
+
+        if (recovery.status !== 'pending') {
+          await this.alertOwner(recovery, customer);
+        } else if (isOlderThan(recovery.createdAt, this.deps.now(), MAX_CUSTOMER_MESSAGE_AGE_MS)) {
+          await this.rejectAndAlertOwner(
+            recovery,
+            customer,
+            recovery.failureCode ?? 'unknown',
+            'gave up after repeated temporary failures',
+          );
+        } else {
+          await this.notify(recovery, customer, true);
+        }
+        processed += 1;
+      } catch (error) {
+        // One broken row must not block the ones behind it.
+        this.logger.error('retry of recovery failed', { recoveryId, error: errorMessage(error) });
+      }
+    }
+
+    return processed;
+  }
+
+  /**
+   * Processes an asynchronous delivery report. Providers accept a message first
+   * and find out later that the number has no WhatsApp, so for real customers
+   * this — not the send call — is where most failures surface.
+   */
+  async recordDelivery(report: {
+    recoveryId: string;
+    channel: 'customer' | 'owner';
+    status: DeliveryStatus;
+    failureCode?: MessagingFailureCode;
+  }): Promise<DeliveryReportResult> {
+    const { recoveryId, channel, status } = report;
+    const failureCode = status === 'failed' ? (report.failureCode ?? 'unknown') : null;
+
+    if (channel === 'owner') {
+      // Nobody is left to tell, and resending what the provider just rejected
+      // would loop. The report script still lists the recovery.
+      if (status === 'failed') {
+        this.logger.error('owner message was not delivered', { recoveryId, code: failureCode });
+      }
+      return { outcome: 'recorded', status };
+    }
+
+    const result = await this.deps.persistence.recoveries.applyDelivery(recoveryId, {
+      status,
+      failureCode,
+      at: this.deps.now(),
+    });
+
+    if (!result) return { outcome: 'unknown_recovery' };
+    if (!result.transition) return { outcome: 'stale' };
+
+    this.logger.info('delivery status recorded', { recoveryId, status, code: failureCode });
+
+    const { recovery, becameUndeliverable } = result.transition;
+    if (!becameUndeliverable) return { outcome: 'recorded', status };
+
+    const customer = await this.deps.persistence.customers.findById(recovery.customerId);
+    if (!customer) throw new Error(`Customer ${recovery.customerId} not found`);
+
+    return {
+      outcome: 'undeliverable',
+      code: recovery.failureCode ?? 'unknown',
+      ownerNotified: await this.alertOwner(recovery, customer),
+    };
+  }
+
+  private claim(recoveryId: string): Promise<CallRecovery | null> {
+    const now = this.deps.now();
+    return this.deps.persistence.recoveries.claim(recoveryId, {
+      now,
+      lockedUntil: addMs(now, LEASE_MS),
+    });
+  }
+
+  /** Sends the customer message, then the owner summary. Needs the lease. */
+  private async notify(
+    recovery: CallRecovery,
+    customer: Customer,
+    retriedPending: boolean,
+  ): Promise<HandleResult> {
+    const { recoveryId, callId, reason } = recovery;
+    const customerContext = { reason, recoveryId };
 
     try {
       await this.deps.messaging.sendToCustomer({
-        toPhone: decision.phone,
+        toPhone: customer.phone,
         body: customerMessage(customerContext),
         template: customerTemplate(customerContext),
-        recoveryId: recovery.recoveryId,
+        recoveryId,
       });
     } catch (error) {
       const message = errorMessage(error);
       const { retryable, code } = classifyMessagingError(error);
 
       this.logger.error('customer notification failed', {
-        callId: event.callId,
-        recoveryId: recovery.recoveryId,
+        callId,
+        recoveryId,
         code,
         retryable,
         error: message,
       });
 
       if (retryable) {
-        // Stays `pending`, so the next provider retry picks it up again.
-        return { outcome: 'send_failed', recoveryId: recovery.recoveryId, error: message };
+        // Stays `pending`; retryDue() or a provider retry picks it up again.
+        await this.deps.persistence.recoveries.recordAttemptFailure(recoveryId, {
+          failureCode: code,
+          nextAttemptAt: addMs(this.deps.now(), retryDelayMs(recovery.attempts + 1)),
+        });
+        return { outcome: 'send_failed', recoveryId, error: message };
       }
 
       // Permanently unreachable — most often a number without WhatsApp. Nobody
       // will retry this, so a human has to take over, and can only do that if
       // they hear about it.
-      return this.rejectAndAlertOwner({
-        callId: event.callId,
-        recoveryId: recovery.recoveryId,
-        phone: decision.phone,
-        code,
-        error: message,
-      });
+      return this.rejectAndAlertOwner(recovery, customer, code, message);
     }
+
+    // Recorded before the owner is told: a crash from here on must not make the
+    // retry message the customer a second time.
+    await this.deps.persistence.recoveries.markNotified(recoveryId, this.deps.now());
 
     // The customer message is the revenue-relevant one. A failing owner
     // notification is worth logging, never worth discarding a reached customer.
     const ownerContext = {
-      phone: decision.phone,
+      phone: customer.phone,
       name: customer.name,
-      reason: recovery.reason,
-      recoveryId: recovery.recoveryId,
-      at: event.endedAt,
+      reason,
+      recoveryId,
+      at: recovery.callEndedAt ?? recovery.createdAt,
       timeZone: this.deps.timeZone,
     };
 
@@ -191,88 +328,107 @@ export class RecoveryService {
         toPhone: this.deps.ownerPhone,
         body: ownerMessage(ownerContext),
         template: ownerTemplate(ownerContext),
-        recoveryId: recovery.recoveryId,
+        recoveryId,
       });
     } catch (error) {
       ownerNotified = false;
       this.logger.error('owner notification failed', {
-        callId: event.callId,
-        recoveryId: recovery.recoveryId,
+        callId,
+        recoveryId,
         error: errorMessage(error),
       });
     }
 
-    await this.deps.persistence.recoveries.markNotified(recovery.recoveryId, this.deps.now());
-
     this.logger.info('recovery notified', {
-      callId: event.callId,
-      recoveryId: recovery.recoveryId,
-      reason: recovery.reason,
+      callId,
+      recoveryId,
+      reason,
       retriedPending,
       ownerNotified,
     });
 
-    return {
-      outcome: 'notified',
-      recoveryId: recovery.recoveryId,
-      reason: recovery.reason,
-      retriedPending,
-      ownerNotified,
-    };
+    return { outcome: 'notified', recoveryId, reason, retriedPending, ownerNotified };
   }
 
   /**
    * Closes a recovery whose customer cannot be reached and tells the owner to
    * call back by hand.
    *
-   * The recovery is closed rather than left pending: nothing will retry it, and
-   * a `pending` row that no one will ever pick up is a lie to phase 3, which
-   * will scan exactly that status for unfinished work.
+   * The recovery is closed rather than left pending: `pending` means "still
+   * owes the customer a message", and this one never will.
    */
-  private async rejectAndAlertOwner(input: {
-    callId: string;
-    recoveryId: string;
-    phone: string;
-    code: MessagingFailureCode;
-    error: string;
-  }): Promise<HandleResult> {
-    const context = { phone: input.phone, recoveryId: input.recoveryId, code: input.code };
+  private async rejectAndAlertOwner(
+    recovery: CallRecovery,
+    customer: Customer,
+    code: MessagingFailureCode,
+    error: string,
+  ): Promise<HandleResult> {
+    await this.deps.persistence.recoveries.markUndeliverable(recovery.recoveryId, {
+      failureCode: code,
+      lockedUntil: addMs(this.deps.now(), LEASE_MS),
+    });
 
-    let ownerNotified = true;
-    try {
-      await this.deps.messaging.sendToOwner({
-        toPhone: this.deps.ownerPhone,
-        body: ownerUndeliverableMessage(context),
-        template: ownerUndeliverableTemplate(context),
-        recoveryId: input.recoveryId,
-      });
-    } catch (error) {
-      // Customer unreachable and owner uninformed: the call is now silently
-      // lost, which is the one outcome this system exists to prevent. Loud.
-      ownerNotified = false;
-      this.logger.error('owner fallback notification failed', {
-        callId: input.callId,
-        recoveryId: input.recoveryId,
-        error: errorMessage(error),
-      });
-    }
-
-    await this.deps.persistence.recoveries.markClosed(input.recoveryId, this.deps.now());
+    const ownerNotified = await this.alertOwner({ ...recovery, failureCode: code }, customer);
 
     this.logger.warn('recovery closed as undeliverable', {
-      callId: input.callId,
-      recoveryId: input.recoveryId,
-      code: input.code,
+      callId: recovery.callId,
+      recoveryId: recovery.recoveryId,
+      code,
       ownerNotified,
     });
 
     return {
       outcome: 'send_rejected',
-      recoveryId: input.recoveryId,
-      code: input.code,
+      recoveryId: recovery.recoveryId,
+      code,
       ownerNotified,
-      error: input.error,
+      error,
     };
+  }
+
+  /**
+   * Asks the owner to call back. Customer unreachable and owner uninformed is
+   * the one outcome this system exists to prevent, so a failed alert stays due
+   * and is retried — whatever the reason: expired credentials are "permanent"
+   * for the provider, but fixed by the owner an hour later.
+   */
+  private async alertOwner(recovery: CallRecovery, customer: Customer): Promise<boolean> {
+    const { recoveryId } = recovery;
+    const context = {
+      phone: customer.phone,
+      recoveryId,
+      code: recovery.failureCode ?? ('unknown' as const),
+    };
+
+    try {
+      await this.deps.messaging.sendToOwner({
+        toPhone: this.deps.ownerPhone,
+        body: ownerUndeliverableMessage(context),
+        template: ownerUndeliverableTemplate(context),
+        recoveryId,
+      });
+    } catch (error) {
+      const now = this.deps.now();
+      const givingUp = isOlderThan(recovery.createdAt, now, MAX_OWNER_ALERT_AGE_MS);
+
+      this.logger.error('owner fallback notification failed', {
+        callId: recovery.callId,
+        recoveryId,
+        givingUp,
+        error: errorMessage(error),
+      });
+
+      await this.deps.persistence.recoveries.recordOwnerAlert(
+        recoveryId,
+        givingUp
+          ? { state: 'failed' }
+          : { state: 'due', nextAttemptAt: addMs(now, OWNER_ALERT_RETRY_MS) },
+      );
+      return false;
+    }
+
+    await this.deps.persistence.recoveries.recordOwnerAlert(recoveryId, { state: 'sent' });
+    return true;
   }
 
   /**
@@ -294,13 +450,16 @@ export class RecoveryService {
     for (let attempt = 0; attempt < MAX_RECOVERY_ID_ATTEMPTS; attempt += 1) {
       const recoveryId = this.deps.generateRecoveryId();
       try {
+        const createdAt = this.deps.now();
         const result = await this.deps.persistence.recoveries.create({
           recoveryId,
           customerId,
           callId: event.callId,
           reason: decision.reason,
           partialOrder,
-          createdAt: this.deps.now(),
+          createdAt,
+          callEndedAt: event.endedAt,
+          lockedUntil: addMs(createdAt, LEASE_MS),
         });
 
         return result.created

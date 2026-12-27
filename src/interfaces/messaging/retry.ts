@@ -37,6 +37,13 @@ export const DEFAULT_RETRY: Required<Pick<RetryOptions, 'attempts' | 'baseDelayM
     maxDelayMs: 4_000,
   };
 
+/**
+ * A provider asking for a longer pause than this is not waited for: the caller
+ * is usually an open webhook request. The error goes back as retryable, and the
+ * background retry takes over.
+ */
+export const MAX_RETRY_AFTER_MS = 10_000;
+
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
@@ -72,6 +79,7 @@ export async function withRetry<T>(
 
       lastError = error;
       if (attempt === attempts) break;
+      if ((error.retryAfterMs ?? 0) > MAX_RETRY_AFTER_MS) break;
 
       // A provider that tells us how long to wait knows better than our curve.
       const delayMs =

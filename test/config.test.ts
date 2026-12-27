@@ -98,6 +98,62 @@ describe('loadConfig', () => {
     });
   });
 
+  describe('PUBLIC_BASE_URL', () => {
+    it('is optional, and an empty value means unset', () => {
+      expect(loadConfig({ ...validEnv, PUBLIC_BASE_URL: '' }).publicBaseUrl).toBeUndefined();
+    });
+
+    it('drops a trailing slash', () => {
+      expect(
+        loadConfig({ ...validEnv, PUBLIC_BASE_URL: 'https://demo.ngrok-free.app/' }).publicBaseUrl,
+      ).toBe('https://demo.ngrok-free.app');
+    });
+
+    it.each(['http://demo.test', 'demo.test', 'https://demo.test/webhooks/vapi'])(
+      'rejects %s',
+      (value) => {
+        expect(() => loadConfig({ ...validEnv, PUBLIC_BASE_URL: value })).toThrow(/PUBLIC_BASE_URL/);
+      },
+    );
+  });
+
+  describe('sandbox mode (TWILIO_ALLOW_FREEFORM)', () => {
+    const sandboxEnv = {
+      ...validEnv,
+      WHATSAPP_PROVIDER: 'twilio',
+      TWILIO_ACCOUNT_SID: 'ACxxx',
+      TWILIO_AUTH_TOKEN: 'token',
+      TWILIO_WHATSAPP_FROM: '+1 415 523 8886',
+      TWILIO_ALLOW_FREEFORM: 'true',
+    };
+
+    it('needs no content sids', () => {
+      expect(loadConfig(sandboxEnv).twilio).toMatchObject({
+        whatsappFrom: '+14155238886',
+        sandboxFreeform: true,
+      });
+    });
+
+    it('is refused for any sender other than the sandbox', () => {
+      expect(() => loadConfig({ ...sandboxEnv, TWILIO_WHATSAPP_FROM: '+41445556677' })).toThrow(
+        /Sandbox/,
+      );
+    });
+
+    it('is refused in production', () => {
+      expect(() => loadConfig({ ...sandboxEnv, NODE_ENV: 'production' })).toThrow(/gesperrt/);
+    });
+
+    it('is off unless it says exactly "true"', () => {
+      expect(() => loadConfig({ ...sandboxEnv, TWILIO_ALLOW_FREEFORM: '1' })).toThrow(
+        /TWILIO_ALLOW_FREEFORM/,
+      );
+      expect(() => loadConfig({ ...sandboxEnv, TWILIO_ALLOW_FREEFORM: '' })).toThrow(
+        /TWILIO_CONTENT_SID/,
+      );
+    });
+  });
+
   it('rejects an unknown provider, signature mode or time zone', () => {
     expect(() => loadConfig({ ...validEnv, WHATSAPP_PROVIDER: 'signal' })).toThrow(ConfigError);
     expect(() => loadConfig({ ...validEnv, VAPI_SIGNATURE_MODE: 'none' })).toThrow(ConfigError);

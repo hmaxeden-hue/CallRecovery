@@ -200,6 +200,8 @@ describe('SqlitePersistence constraints', () => {
       reason: 'missed_call' as const,
       partialOrder: null,
       createdAt: '2026-08-09T12:33:00.000Z',
+      callEndedAt: '2026-08-09T12:32:00.000Z',
+      lockedUntil: '2026-08-09T12:35:00.000Z',
     };
 
     expect(await persistence.recoveries.create(input)).toMatchObject({ created: true });
@@ -218,6 +220,8 @@ describe('SqlitePersistence constraints', () => {
       reason: 'missed_call' as const,
       partialOrder: null,
       createdAt: '2026-08-09T12:33:00.000Z',
+      callEndedAt: '2026-08-09T12:32:00.000Z',
+      lockedUntil: '2026-08-09T12:35:00.000Z',
     };
 
     await persistence.recoveries.create(input);
@@ -227,11 +231,13 @@ describe('SqlitePersistence constraints', () => {
     ).rejects.toBeInstanceOf(RecoveryIdConflictError);
   });
 
-  it('rejects an unknown recovery id on markNotified and markClosed', async () => {
+  it('rejects an unknown recovery id on every state change', async () => {
     await expect(persistence.recoveries.markNotified('R-XXXX', 'now')).rejects.toThrow(
       /Unknown recovery id/,
     );
-    await expect(persistence.recoveries.markClosed('R-XXXX', 'now')).rejects.toThrow(
+    await expect(
+      persistence.recoveries.markUndeliverable('R-XXXX', { failureCode: 'unknown', lockedUntil: 'x' }),
+    ).rejects.toThrow(
       /Unknown recovery id/,
     );
   });
@@ -245,13 +251,19 @@ describe('SqlitePersistence constraints', () => {
       reason: 'missed_call',
       partialOrder: null,
       createdAt: '2026-08-09T12:33:00.000Z',
+      callEndedAt: '2026-08-09T12:32:00.000Z',
+      lockedUntil: '2026-08-09T12:35:00.000Z',
     });
 
-    await persistence.recoveries.markClosed('R-7F3K', '2026-08-09T12:34:00.000Z');
+    await persistence.recoveries.markUndeliverable('R-7F3K', {
+      failureCode: 'not_on_whatsapp',
+      lockedUntil: '2026-08-09T12:36:00.000Z',
+    });
 
     const [recovery] = persistence.listRecoveries();
     expect(recovery?.status).toBe('closed');
     expect(recovery?.notifiedAt).toBeNull();
+    expect(recovery).toMatchObject({ failureCode: 'not_on_whatsapp', ownerAlert: 'due' });
   });
 
   it('generates unbiased ids through crypto.randomInt in the wiring path', () => {

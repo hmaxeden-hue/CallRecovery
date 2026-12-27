@@ -7,7 +7,9 @@
  * rule forbids. The cost today is a handful of awaits.
  */
 
+import type { DeliveryReport, DeliveryTransition } from '../../core/delivery.js';
 import type { CallRecovery, Customer, RecoveryReason } from '../../core/types.js';
+import type { MessagingFailureCode } from '../messaging/messaging-port.js';
 
 export type UpsertCustomerInput = {
   /** E.164, already normalized by the core. */
@@ -23,6 +25,9 @@ export type CreateRecoveryInput = {
   /** JSON string of the raw partial order, or null. */
   partialOrder: string | null;
   createdAt: string;
+  callEndedAt: string;
+  /** The creator starts sending right away, so the row is born leased. */
+  lockedUntil: string;
 };
 
 /**
@@ -50,19 +55,55 @@ export class RecoveryIdConflictError extends Error {
 export interface CustomerRepo {
   /** Creates the customer, or returns the existing one for that phone number. */
   upsertByPhone(input: UpsertCustomerInput): Promise<Customer>;
+  findById(id: string): Promise<Customer | null>;
 }
 
 export interface CallRecoveryRepo {
   findByCallId(callId: string): Promise<CallRecovery | null>;
   /** @throws {RecoveryIdConflictError} when recoveryId is taken. */
   create(input: CreateRecoveryInput): Promise<CreateRecoveryResult>;
-  markNotified(recoveryId: string, notifiedAt: string): Promise<void>;
   /**
-   * Ends a recovery without having reached the customer. `notifiedAt` stays
-   * null on purpose — nobody was notified, and the timestamp must not claim
-   * otherwise.
+   * Takes the lease on a recovery that still owes someone a message. Must be
+   * atomic: of two concurrent callers exactly one gets the row, the other null.
+   * This is what keeps a webhook replay and the background retry from sending
+   * the same message twice.
    */
-  markClosed(recoveryId: string, closedAt: string): Promise<void>;
+  claim(recoveryId: string, input: { now: string; lockedUntil: string }): Promise<CallRecovery | null>;
+  /** Ids of unleased recoveries whose next attempt is due, oldest first. */
+  listDue(now: string, limit: number): Promise<string[]>;
+  /**
+   * The provider accepted the customer message. No effect on a recovery that is
+   * no longer pending: a failure report can overtake the send call itself.
+   */
+  markNotified(recoveryId: string, notifiedAt: string): Promise<void>;
+  /** Temporary failure: stays pending, releases the lease. */
+  recordAttemptFailure(
+    recoveryId: string,
+    input: { failureCode: MessagingFailureCode; nextAttemptAt: string },
+  ): Promise<void>;
+  /**
+   * Ends a recovery without having reached the customer and makes the owner
+   * alert due, in one step — a crash in between must not lose the alert.
+   * `notifiedAt` is left alone: nobody was notified, and the timestamp must not
+   * claim otherwise.
+   */
+  markUndeliverable(
+    recoveryId: string,
+    input: { failureCode: MessagingFailureCode; lockedUntil: string },
+  ): Promise<void>;
+  /** Releases the lease. `nextAttemptAt` set means the alert stays due. */
+  recordOwnerAlert(
+    recoveryId: string,
+    input: { state: 'sent' | 'failed' } | { state: 'due'; nextAttemptAt: string },
+  ): Promise<void>;
+  /**
+   * Applies `applyDeliveryReport` atomically.
+   * Null transition: stale report. Null result: unknown recovery.
+   */
+  applyDelivery(
+    recoveryId: string,
+    report: DeliveryReport,
+  ): Promise<{ transition: DeliveryTransition | null } | null>;
 }
 
 export interface PersistencePort {

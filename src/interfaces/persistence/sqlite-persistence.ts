@@ -15,7 +15,16 @@ import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import type { Database as DatabaseHandle } from 'better-sqlite3';
 
-import type { CallRecovery, Customer, RecoveryReason, RecoveryStatus } from '../../core/types.js';
+import { applyDeliveryReport } from '../../core/delivery.js';
+import type {
+  CallRecovery,
+  Customer,
+  DeliveryStatus,
+  OwnerAlertState,
+  RecoveryReason,
+  RecoveryStatus,
+} from '../../core/types.js';
+import type { MessagingFailureCode } from '../messaging/messaging-port.js';
 import {
   RecoveryIdConflictError,
   type CallRecoveryRepo,
@@ -26,7 +35,15 @@ import {
   type UpsertCustomerInput,
 } from './persistence-port.js';
 
-export const SCHEMA_SQL = `
+/**
+ * Migrations, applied in order. `PRAGMA user_version` counts how many a file
+ * has seen. Never edit an entry that has shipped — append a new one.
+ *
+ * The first entry uses IF NOT EXISTS because databases created before this
+ * mechanism existed already have these tables but still report version 0.
+ */
+export const MIGRATIONS: readonly string[] = [
+  `
 CREATE TABLE IF NOT EXISTS customers (
   id          TEXT PRIMARY KEY,
   phone       TEXT NOT NULL UNIQUE,
@@ -48,7 +65,44 @@ CREATE TABLE IF NOT EXISTS call_recoveries (
 -- Phase 2 will scan for recoveries that still owe someone a follow-up.
 CREATE INDEX IF NOT EXISTS idx_call_recoveries_status ON call_recoveries(status);
 CREATE INDEX IF NOT EXISTS idx_call_recoveries_customer ON call_recoveries(customer_id);
-`;
+`,
+  `
+ALTER TABLE call_recoveries ADD COLUMN call_ended_at TEXT;
+ALTER TABLE call_recoveries ADD COLUMN failure_code TEXT;
+ALTER TABLE call_recoveries ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE call_recoveries ADD COLUMN next_attempt_at TEXT;
+ALTER TABLE call_recoveries ADD COLUMN locked_until TEXT;
+ALTER TABLE call_recoveries ADD COLUMN owner_alert TEXT
+  CHECK (owner_alert IN ('due', 'sent', 'failed'));
+ALTER TABLE call_recoveries ADD COLUMN delivery_status TEXT
+  CHECK (delivery_status IN ('sent', 'delivered', 'read', 'failed'));
+ALTER TABLE call_recoveries ADD COLUMN delivery_updated_at TEXT;
+
+CREATE INDEX idx_call_recoveries_owner_alert ON call_recoveries(owner_alert);
+`,
+];
+
+function migrate(db: DatabaseHandle): void {
+  const current = db.pragma('user_version', { simple: true }) as number;
+  if (current > MIGRATIONS.length) {
+    throw new Error(
+      `Datenbank hat Schema-Version ${current}, dieser Stand kennt nur ${MIGRATIONS.length}. ` +
+        'Bitte die neuere Programmversion starten.',
+    );
+  }
+
+  // All or nothing: a crash halfway must not leave a half-migrated file.
+  db.transaction(() => {
+    for (let version = current; version < MIGRATIONS.length; version += 1) {
+      db.exec(MIGRATIONS[version] as string);
+    }
+    db.pragma(`user_version = ${MIGRATIONS.length}`);
+  }).immediate();
+}
+
+/** A recovery that still owes the customer a message or the owner an alert. */
+const OWES_MESSAGE = `(status = 'pending' OR owner_alert = 'due')`;
+const UNLOCKED = `(locked_until IS NULL OR locked_until <= @now)`;
 
 type CustomerRow = {
   id: string;
@@ -66,6 +120,14 @@ type RecoveryRow = {
   partial_order: string | null;
   created_at: string;
   notified_at: string | null;
+  call_ended_at: string | null;
+  failure_code: MessagingFailureCode | null;
+  attempts: number;
+  next_attempt_at: string | null;
+  locked_until: string | null;
+  owner_alert: OwnerAlertState | null;
+  delivery_status: DeliveryStatus | null;
+  delivery_updated_at: string | null;
 };
 
 function toCustomer(row: CustomerRow): Customer {
@@ -82,6 +144,14 @@ function toRecovery(row: RecoveryRow): CallRecovery {
     partialOrder: row.partial_order,
     createdAt: row.created_at,
     notifiedAt: row.notified_at,
+    callEndedAt: row.call_ended_at,
+    failureCode: row.failure_code,
+    attempts: row.attempts,
+    nextAttemptAt: row.next_attempt_at,
+    lockedUntil: row.locked_until,
+    ownerAlert: row.owner_alert,
+    deliveryStatus: row.delivery_status,
+    deliveryUpdatedAt: row.delivery_updated_at,
   };
 }
 
@@ -118,7 +188,7 @@ export class SqlitePersistence implements PersistencePort {
     // default in SQLite and has to be enabled per connection.
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
-    this.db.exec(SCHEMA_SQL);
+    migrate(this.db);
   }
 
   readonly customers: CustomerRepo = {
@@ -139,6 +209,13 @@ export class SqlitePersistence implements PersistencePort {
       if (!row) throw new Error(`Customer upsert returned no row for ${input.phone}`);
       return toCustomer(row);
     },
+
+    findById: async (id: string): Promise<Customer | null> => {
+      const row = this.db
+        .prepare<[string], CustomerRow>('SELECT * FROM customers WHERE id = ?')
+        .get(id);
+      return row ? toCustomer(row) : null;
+    },
   };
 
   readonly recoveries: CallRecoveryRepo = {
@@ -153,12 +230,13 @@ export class SqlitePersistence implements PersistencePort {
       try {
         const row = this.db
           .prepare<
-            [string, string, string, RecoveryReason, string | null, string],
+            [string, string, string, RecoveryReason, string | null, string, string, string],
             RecoveryRow
           >(
             `INSERT INTO call_recoveries
-               (recovery_id, customer_id, call_id, reason, status, partial_order, created_at, notified_at)
-             VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL)
+               (recovery_id, customer_id, call_id, reason, status, partial_order, created_at,
+                call_ended_at, locked_until)
+             VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
              RETURNING *`,
           )
           .get(
@@ -168,6 +246,8 @@ export class SqlitePersistence implements PersistencePort {
             input.reason,
             input.partialOrder,
             input.createdAt,
+            input.callEndedAt,
+            input.lockedUntil,
           );
 
         if (!row) throw new Error(`Recovery insert returned no row for ${input.recoveryId}`);
@@ -190,24 +270,132 @@ export class SqlitePersistence implements PersistencePort {
       }
     },
 
-    markNotified: async (recoveryId: string, notifiedAt: string): Promise<void> => {
-      const result = this.db
+    claim: async (recoveryId, { now, lockedUntil }) => {
+      // One conditional UPDATE, so two callers cannot both see the row as free.
+      const row = this.db
+        .prepare<[{ recoveryId: string; now: string; lockedUntil: string }], RecoveryRow>(
+          `UPDATE call_recoveries SET locked_until = @lockedUntil
+           WHERE recovery_id = @recoveryId AND ${OWES_MESSAGE} AND ${UNLOCKED}
+           RETURNING *`,
+        )
+        .get({ recoveryId, now, lockedUntil });
+      return row ? toRecovery(row) : null;
+    },
+
+    listDue: async (now, limit) =>
+      this.db
+        .prepare<[{ now: string; limit: number }], { recovery_id: string }>(
+          `SELECT recovery_id FROM call_recoveries
+           WHERE ${OWES_MESSAGE} AND ${UNLOCKED}
+             AND (next_attempt_at IS NULL OR next_attempt_at <= @now)
+           ORDER BY created_at LIMIT @limit`,
+        )
+        .all({ now, limit })
+        .map((row) => row.recovery_id),
+
+    markNotified: async (recoveryId, notifiedAt) => {
+      this.requireRecovery(recoveryId);
+      this.db
         .prepare<[string, string]>(
-          `UPDATE call_recoveries SET status = 'notified', notified_at = ? WHERE recovery_id = ?`,
+          `UPDATE call_recoveries
+           SET status = 'notified', notified_at = ?, attempts = attempts + 1,
+               failure_code = NULL, next_attempt_at = NULL, locked_until = NULL
+           WHERE recovery_id = ? AND status = 'pending'`,
         )
         .run(notifiedAt, recoveryId);
-
-      if (result.changes === 0) throw new Error(`Unknown recovery id: ${recoveryId}`);
     },
 
-    markClosed: async (recoveryId: string): Promise<void> => {
-      const result = this.db
-        .prepare<[string]>(`UPDATE call_recoveries SET status = 'closed' WHERE recovery_id = ?`)
-        .run(recoveryId);
-
-      if (result.changes === 0) throw new Error(`Unknown recovery id: ${recoveryId}`);
+    recordAttemptFailure: async (recoveryId, { failureCode, nextAttemptAt }) => {
+      this.requireRecovery(recoveryId);
+      this.db
+        .prepare<[string, string, string]>(
+          `UPDATE call_recoveries
+           SET attempts = attempts + 1, failure_code = ?, next_attempt_at = ?, locked_until = NULL
+           WHERE recovery_id = ? AND status = 'pending'`,
+        )
+        .run(failureCode, nextAttemptAt, recoveryId);
     },
+
+    markUndeliverable: async (recoveryId, { failureCode, lockedUntil }) => {
+      this.requireRecovery(recoveryId);
+      this.db
+        .prepare<[string, string, string]>(
+          `UPDATE call_recoveries
+           SET status = 'closed', failure_code = ?, owner_alert = 'due',
+               next_attempt_at = NULL, locked_until = ?
+           WHERE recovery_id = ?`,
+        )
+        .run(failureCode, lockedUntil, recoveryId);
+    },
+
+    recordOwnerAlert: async (recoveryId, input) => {
+      this.requireRecovery(recoveryId);
+      this.db
+        .prepare<[string, string | null, string]>(
+          `UPDATE call_recoveries
+           SET owner_alert = ?, next_attempt_at = ?, locked_until = NULL
+           WHERE recovery_id = ?`,
+        )
+        .run(input.state, input.state === 'due' ? input.nextAttemptAt : null, recoveryId);
+    },
+
+    applyDelivery: async (recoveryId, report) =>
+      // The rule itself is a pure function in core; the transaction makes
+      // read-decide-write atomic.
+      this.db
+        .transaction(() => {
+          const current = this.findRecovery(recoveryId);
+          if (!current) return null;
+
+          const transition = applyDeliveryReport(current, report);
+          if (transition) {
+            const next = transition.recovery;
+            this.db
+              .prepare(
+                `UPDATE call_recoveries
+                 SET status = @status, failure_code = @failureCode, owner_alert = @ownerAlert,
+                     next_attempt_at = @nextAttemptAt, locked_until = @lockedUntil,
+                     delivery_status = @deliveryStatus, delivery_updated_at = @deliveryUpdatedAt
+                 WHERE recovery_id = @recoveryId`,
+              )
+              .run({
+                recoveryId,
+                status: next.status,
+                failureCode: next.failureCode,
+                ownerAlert: next.ownerAlert,
+                nextAttemptAt: next.nextAttemptAt,
+                lockedUntil: next.lockedUntil,
+                deliveryStatus: next.deliveryStatus,
+                deliveryUpdatedAt: next.deliveryUpdatedAt,
+              });
+          }
+          return { transition };
+        })
+        .immediate(),
   };
+
+  private findRecovery(recoveryId: string): CallRecovery | null {
+    const row = this.db
+      .prepare<[string], RecoveryRow>('SELECT * FROM call_recoveries WHERE recovery_id = ?')
+      .get(recoveryId);
+    return row ? toRecovery(row) : null;
+  }
+
+  private requireRecovery(recoveryId: string): void {
+    if (!this.findRecovery(recoveryId)) throw new Error(`Unknown recovery id: ${recoveryId}`);
+  }
+
+  /** Read model for the report script: recoveries with the number to call. */
+  listWithPhone(since: string): Array<CallRecovery & { phone: string; name: string | null }> {
+    return this.db
+      .prepare<[string], RecoveryRow & { phone: string; name: string | null }>(
+        `SELECT r.*, c.phone, c.name FROM call_recoveries r
+         JOIN customers c ON c.id = r.customer_id
+         WHERE r.created_at >= ? ORDER BY r.created_at`,
+      )
+      .all(since)
+      .map((row) => ({ ...toRecovery(row), phone: row.phone, name: row.name }));
+  }
 
   /** Read model for the simulation script and tests — not part of the port. */
   listRecoveries(): CallRecovery[] {

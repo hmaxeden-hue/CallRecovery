@@ -139,6 +139,59 @@ describe('mapVapiWebhook', () => {
   });
 });
 
+describe('artifact.structuredOutputs', () => {
+  const withOutputs = (structuredOutputs: unknown, analysis: unknown = {}) =>
+    mapVapiWebhook(payload({ analysis, artifact: { structuredOutputs } }));
+
+  it('takes an object output apart like structuredData', () => {
+    const result = withOutputs({
+      'so-1': {
+        name: 'Bestellung',
+        result: { orderCompleted: false, callerName: 'Meier', items: [{ sku: 'BIER-50', qty: 2 }] },
+      },
+    });
+
+    expect(result).toMatchObject({
+      status: 'mapped',
+      event: {
+        orderCompleted: false,
+        callerName: 'Meier',
+        partialOrder: { items: [{ sku: 'BIER-50', qty: 2 }] },
+      },
+    });
+  });
+
+  it('reads one output per field', () => {
+    expect(
+      withOutputs({
+        a: { name: 'orderCompleted', result: true },
+        b: { name: 'callerName', result: 'Meier' },
+      }),
+    ).toMatchObject({ event: { orderCompleted: true, callerName: 'Meier' } });
+  });
+
+  it('does not mistake a call summary for order content', () => {
+    const result = withOutputs({
+      a: { name: 'Call Summary', result: 'Kunde hat aufgelegt.' },
+      b: { name: 'orderCompleted', result: false },
+    });
+    expect(result).toMatchObject({ event: { partialOrder: {} } });
+  });
+
+  it('falls back to structuredData when extraction failed', () => {
+    const result = withOutputs(
+      { a: { name: 'Bestellung', result: null } },
+      { structuredData: { orderCompleted: true } },
+    );
+    expect(result).toMatchObject({ event: { orderCompleted: true } });
+  });
+
+  it('survives a malformed value', () => {
+    expect(withOutputs('nope')).toMatchObject({ status: 'mapped' });
+    expect(withOutputs({ a: null, b: 7 })).toMatchObject({ status: 'mapped' });
+  });
+});
+
 describe('deriveOrderCompleted', () => {
   it('reads the explicit flag from structuredData', () => {
     expect(deriveOrderCompleted({ structuredData: { orderCompleted: true } })).toBe(true);
