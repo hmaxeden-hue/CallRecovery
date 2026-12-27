@@ -50,3 +50,24 @@ export function verifyTwilioSignature(input: {
     return expected.length === provided.length && timingSafeEqual(expected, provided);
   });
 }
+
+/**
+ * Checks a request that came in on a Twilio route.
+ *
+ * Behind ngrok or a reverse proxy the request URL shows the internal host, so
+ * the signed URL is rebuilt from configuration plus the raw query string.
+ */
+export function verifyTwilioRequest(
+  request: { url: string; header: (name: string) => string | undefined },
+  input: { authToken: string; publicUrl: string; params: URLSearchParams },
+): boolean {
+  const queryStart = request.url.indexOf('?');
+  const query = queryStart === -1 ? '' : request.url.slice(queryStart);
+
+  return verifyTwilioSignature({
+    authToken: input.authToken,
+    url: input.publicUrl + query,
+    params: input.params,
+    signature: request.header(TWILIO_SIGNATURE_HEADER),
+  });
+}

@@ -6,7 +6,10 @@ import {
   failureLabel,
   formatLocalTime,
   ownerMessage,
+  ownerReplyMessage,
+  ownerReplyTemplate,
   ownerTemplate,
+  replyExcerpt,
   ownerUndeliverableMessage,
   ownerUndeliverableTemplate,
   reasonLabel,
@@ -197,6 +200,15 @@ describe('templates', () => {
       ],
     ];
 
+    const reply = {
+      phone: '+41791234567',
+      name: 'Meier',
+      recoveryId: 'R-7F3K',
+      text: '2 Harassen Bier\r\n\n1 Kiste Mineral',
+      mediaCount: 1,
+    };
+    pairs.push([ownerReplyTemplate(reply), ownerReplyMessage(reply)]);
+
     for (const [template, text] of pairs) {
       for (const variable of template.variables) {
         expect(text).toContain(variable);
@@ -216,6 +228,21 @@ describe('templates', () => {
         expect(variable).not.toMatch(/[\n\r\t]/);
       }
     }
+  });
+});
+
+describe('replyExcerpt', () => {
+  it('keeps order lines apart on one line', () => {
+    expect(replyExcerpt('2 Harassen Bier\r\n\n 1 Kiste\tMineral\n', 0)).toBe(
+      '2 Harassen Bier / 1 Kiste Mineral',
+    );
+  });
+
+  it('is never empty, and says when something is missing', () => {
+    expect(replyExcerpt('  ', 0)).toBe('(ohne Text)');
+    expect(replyExcerpt('', 1)).toBe('[1 Anhang, siehe Twilio]');
+    expect(replyExcerpt('Foto', 2)).toBe('Foto [2 Anhänge, siehe Twilio]');
+    expect(replyExcerpt('x'.repeat(2_000), 0)).toMatch(/^x{700}… \(gekürzt\)$/);
   });
 });
 

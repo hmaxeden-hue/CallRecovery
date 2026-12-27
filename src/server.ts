@@ -9,9 +9,10 @@ import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 
 import { createApp, type App } from './app.js';
+import { createTwilioReplyRoute } from './interfaces/intake/twilio-reply-webhook.js';
 import { createTwilioStatusRoute } from './interfaces/intake/twilio-status-webhook.js';
 import { VAPI_WEBHOOK_PATH, createVapiWebhookRoute } from './interfaces/intake/vapi-webhook.js';
-import { TWILIO_STATUS_PATH } from './interfaces/messaging/twilio-messaging.js';
+import { TWILIO_REPLY_PATH, TWILIO_STATUS_PATH } from './interfaces/messaging/twilio-messaging.js';
 import { startRetryLoop } from './retry-loop.js';
 
 const RETRY_INTERVAL_MS = 30_000;
@@ -30,15 +31,9 @@ export function createHttpApp(app: App): Hono {
 
   const { twilio, publicBaseUrl } = app.config;
   if (twilio && publicBaseUrl) {
-    http.route(
-      TWILIO_STATUS_PATH,
-      createTwilioStatusRoute({
-        service: app.service,
-        authToken: twilio.authToken,
-        publicBaseUrl,
-        logger: app.logger,
-      }),
-    );
+    const shared = { authToken: twilio.authToken, publicBaseUrl, logger: app.logger };
+    http.route(TWILIO_STATUS_PATH, createTwilioStatusRoute({ service: app.service, ...shared }));
+    http.route(TWILIO_REPLY_PATH, createTwilioReplyRoute({ replies: app.replies, ...shared }));
   }
 
   return http;
@@ -56,7 +51,11 @@ function main(): void {
     });
   });
 
-  const retryLoop = startRetryLoop(() => app.service.retryDue(), {
+  const retryAll = async () => {
+    await app.service.retryDue();
+    await app.replies.retryDue();
+  };
+  const retryLoop = startRetryLoop(retryAll, {
     intervalMs: RETRY_INTERVAL_MS,
     onError: (error) =>
       app.logger.error('retry run failed', {

@@ -10,7 +10,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { applyDeliveryReport } from '../../core/delivery.js';
-import type { CallRecovery, Customer } from '../../core/types.js';
+import type { CallRecovery, Customer, CustomerReply } from '../../core/types.js';
 import {
   RecoveryIdConflictError,
   type CallRecoveryRepo,
@@ -18,12 +18,14 @@ import {
   type CreateRecoveryResult,
   type CustomerRepo,
   type PersistencePort,
+  type ReplyRepo,
   type UpsertCustomerInput,
 } from './persistence-port.js';
 
 export class InMemoryPersistence implements PersistencePort {
   private readonly customersByPhone = new Map<string, Customer>();
   private readonly recoveriesById = new Map<string, CallRecovery>();
+  private readonly repliesById = new Map<string, CustomerReply>();
   private readonly recoveryIdByCallId = new Map<string, string>();
 
   constructor(private readonly now: () => string = () => new Date().toISOString()) {}
@@ -54,6 +56,11 @@ export class InMemoryPersistence implements PersistencePort {
       const customer = [...this.customersByPhone.values()].find((entry) => entry.id === id);
       return customer ? { ...customer } : null;
     },
+
+    findByPhone: async (phone: string): Promise<Customer | null> => {
+      const customer = this.customersByPhone.get(phone);
+      return customer ? { ...customer } : null;
+    },
   };
 
   readonly recoveries: CallRecoveryRepo = {
@@ -62,6 +69,15 @@ export class InMemoryPersistence implements PersistencePort {
       if (!recoveryId) return null;
       const recovery = this.recoveriesById.get(recoveryId);
       return recovery ? { ...recovery } : null;
+    },
+
+    findLatestByPhone: async (phone) => {
+      const customerId = this.customersByPhone.get(phone)?.id;
+      const latest = [...this.recoveriesById.values()]
+        .filter((recovery) => recovery.customerId === customerId)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .at(-1);
+      return latest ? { ...latest } : null;
     },
 
     create: async (input: CreateRecoveryInput): Promise<CreateRecoveryResult> => {
@@ -159,12 +175,57 @@ export class InMemoryPersistence implements PersistencePort {
       });
     },
 
+    markResumed: async (recoveryId) => {
+      const { status } = this.require(recoveryId);
+      if (status !== 'pending' && status !== 'notified') return;
+      this.update(recoveryId, { status: 'resumed', nextAttemptAt: null, lockedUntil: null });
+    },
+
     applyDelivery: async (recoveryId, report) => {
       const recovery = this.recoveriesById.get(recoveryId);
       if (!recovery) return null;
       const transition = applyDeliveryReport(recovery, report);
       if (transition) this.update(recoveryId, transition.recovery);
       return { transition };
+    },
+  };
+
+  readonly replies: ReplyRepo = {
+    create: async (reply) => {
+      if (this.repliesById.has(reply.messageId)) return false;
+      this.repliesById.set(reply.messageId, { ...reply });
+      return true;
+    },
+
+    claim: async (messageId, { now, lockedUntil }) => {
+      const reply = this.repliesById.get(messageId);
+      if (!reply || reply.forwardState !== 'due' || isLocked(reply, now)) return null;
+      const claimed = { ...reply, lockedUntil };
+      this.repliesById.set(messageId, claimed);
+      return { ...claimed };
+    },
+
+    listDue: async (now, limit) =>
+      [...this.repliesById.values()]
+        .filter(
+          (reply) =>
+            reply.forwardState === 'due' &&
+            !isLocked(reply, now) &&
+            (reply.nextAttemptAt === null || reply.nextAttemptAt <= now),
+        )
+        .slice(0, limit)
+        .map((reply) => reply.messageId),
+
+    recordForward: async (messageId, input) => {
+      const reply = this.repliesById.get(messageId);
+      if (!reply) throw new Error(`Unknown reply: ${messageId}`);
+      this.repliesById.set(messageId, {
+        ...reply,
+        forwardState: input.state,
+        attempts: reply.attempts + 1,
+        nextAttemptAt: input.state === 'due' ? input.nextAttemptAt : null,
+        lockedUntil: null,
+      });
     },
   };
 
@@ -186,6 +247,11 @@ export class InMemoryPersistence implements PersistencePort {
   }
 
   /** Test/debug helper — not part of the port. */
+  listReplies(): CustomerReply[] {
+    return [...this.repliesById.values()].map((reply) => ({ ...reply }));
+  }
+
+  /** Test/debug helper — not part of the port. */
   listCustomers(): Customer[] {
     return [...this.customersByPhone.values()].map((customer) => ({ ...customer }));
   }
@@ -195,6 +261,6 @@ function owesMessage(recovery: CallRecovery): boolean {
   return recovery.status === 'pending' || recovery.ownerAlert === 'due';
 }
 
-function isLocked(recovery: CallRecovery, now: string): boolean {
-  return recovery.lockedUntil !== null && recovery.lockedUntil > now;
+function isLocked(row: { lockedUntil: string | null }, now: string): boolean {
+  return row.lockedUntil !== null && row.lockedUntil > now;
 }

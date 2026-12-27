@@ -128,6 +128,24 @@ export type HandleResult =
       error: string;
     };
 
+/** A WhatsApp message a customer sent us. */
+export type CustomerReply = {
+  /** Provider message id — the idempotency key. */
+  messageId: string;
+  /** E.164 */
+  phone: string;
+  /** The customer's latest recovery, or null for someone we never wrote to. */
+  recoveryId: string | null;
+  text: string;
+  mediaCount: number;
+  receivedAt: string;
+  /** Has the owner got it? `failed` means we gave up. */
+  forwardState: 'due' | 'sent' | 'failed';
+  attempts: number;
+  nextAttemptAt: string | null;
+  lockedUntil: string | null;
+};
+
 /** Result of processing one asynchronous delivery report. */
 export type DeliveryReportResult =
   | { outcome: 'recorded'; status: DeliveryStatus }

@@ -11,11 +11,8 @@ import { Hono } from 'hono';
 
 import type { RecoveryService } from '../../core/recovery-service.js';
 import { silentLogger, type DeliveryStatus, type Logger } from '../../core/types.js';
-import {
-  TWILIO_STATUS_PATH,
-  twilioFailureCode,
-} from '../messaging/twilio-messaging.js';
-import { TWILIO_SIGNATURE_HEADER, verifyTwilioSignature } from './twilio-signature.js';
+import { TWILIO_STATUS_PATH, twilioFailureCode } from '../messaging/twilio-messaging.js';
+import { verifyTwilioRequest } from './twilio-signature.js';
 
 /** accepted, queued, sending and scheduled carry no news and are not listed. */
 const STATUS_MAP: Record<string, DeliveryStatus> = {
@@ -42,16 +39,10 @@ export function createTwilioStatusRoute(deps: TwilioStatusWebhookDeps): Hono {
   route.post('/', async (c) => {
     const params = new URLSearchParams(await c.req.text());
 
-    // Behind ngrok or a reverse proxy the request URL shows the internal host,
-    // so the signed URL is rebuilt from configuration plus the raw query.
-    const queryStart = c.req.url.indexOf('?');
-    const query = queryStart === -1 ? '' : c.req.url.slice(queryStart);
-
-    const valid = verifyTwilioSignature({
+    const valid = verifyTwilioRequest(c.req, {
       authToken: deps.authToken,
-      url: `${deps.publicBaseUrl}${TWILIO_STATUS_PATH}${query}`,
+      publicUrl: `${deps.publicBaseUrl}${TWILIO_STATUS_PATH}`,
       params,
-      signature: c.req.header(TWILIO_SIGNATURE_HEADER),
     });
     if (!valid) {
       logger.warn('twilio status callback rejected', {

@@ -8,7 +8,7 @@
  */
 
 import { loadConfigOrExit } from '../src/config.js';
-import { failureLabel } from '../src/core/messages.js';
+import { failureLabel, replyExcerpt } from '../src/core/messages.js';
 import { SqlitePersistence } from '../src/interfaces/persistence/sqlite-persistence.js';
 
 const index = process.argv.indexOf('--days');
@@ -22,6 +22,7 @@ const config = loadConfigOrExit();
 const persistence = new SqlitePersistence({ databasePath: config.databasePath });
 const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
 const recoveries = persistence.listWithPhone(since);
+const replies = persistence.listReplies().filter((reply) => reply.receivedAt >= since);
 persistence.close();
 
 const count = (test: (recovery: (typeof recoveries)[number]) => boolean) =>
@@ -34,16 +35,18 @@ console.log(
   `${count((r) => r.deliveryStatus === 'delivered' || r.deliveryStatus === 'read')}  davon nachweislich zugestellt`,
 );
 console.log(`${count((r) => r.deliveryStatus === 'read')}  davon gelesen`);
+console.log(`${count((r) => r.status === 'resumed')}  Kunde hat geantwortet`);
 console.log(`${count((r) => r.status === 'pending')}  Versand noch offen`);
 console.log(`${count((r) => r.status === 'closed')}  nicht zustellbar`);
 
 const callBack = recoveries.filter((r) => r.failureCode !== null && r.status === 'closed');
+const time = new Intl.DateTimeFormat('de-CH', {
+  timeZone: config.timeZone,
+  dateStyle: 'short',
+  timeStyle: 'short',
+});
+
 if (callBack.length > 0) {
-  const time = new Intl.DateTimeFormat('de-CH', {
-    timeZone: config.timeZone,
-    dateStyle: 'short',
-    timeStyle: 'short',
-  });
   console.log('\nVon Hand zurückrufen:\n');
   for (const r of callBack) {
     console.log(
@@ -51,6 +54,15 @@ if (callBack.length > 0) {
         `${time.format(new Date(r.callEndedAt ?? r.createdAt))}  ${failureLabel(r.failureCode ?? 'unknown')}` +
         (r.ownerAlert === 'sent' ? '' : '  (Owner-Meldung noch nicht angekommen)'),
     );
+  }
+}
+
+if (replies.length > 0) {
+  console.log('\nAntworten:\n');
+  for (const reply of replies) {
+    const missed = reply.forwardState === 'sent' ? '' : '  (noch nicht an Owner weitergeleitet)';
+    console.log(`  ${reply.recoveryId ?? '------'}  ${reply.phone}  ${time.format(new Date(reply.receivedAt))}${missed}`);
+    console.log(`          ${replyExcerpt(reply.text, reply.mediaCount)}`);
   }
 }
 console.log('');

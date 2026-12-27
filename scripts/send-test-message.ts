@@ -17,6 +17,8 @@ import {
   customerMessage,
   customerTemplate,
   ownerMessage,
+  ownerReplyMessage,
+  ownerReplyTemplate,
   ownerTemplate,
   ownerUndeliverableMessage,
   ownerUndeliverableTemplate,
@@ -67,10 +69,20 @@ function buildVariant(key: string, phone: string, timeZone: string): Variant {
         template: ownerUndeliverableTemplate(context),
       };
     }
+    case 'owner_customer_reply': {
+      const context = {
+        phone,
+        name: 'Testkunde',
+        recoveryId: TEST_RECOVERY_ID,
+        text: '2 Harassen Bier\n1 Kiste Mineral',
+        mediaCount: 0,
+      };
+      return { body: ownerReplyMessage(context), template: ownerReplyTemplate(context) };
+    }
     default:
       throw new Error(
         `Unbekanntes Template "${key}". Erlaubt: customer_missed_call, ` +
-          'customer_incomplete_order, owner_lost_order, owner_undeliverable',
+          'customer_incomplete_order, owner_lost_order, owner_undeliverable, owner_customer_reply',
       );
   }
 }
@@ -99,7 +111,7 @@ async function main(): Promise<void> {
     else await app.messaging.sendToCustomer(message);
 
     console.log('\n✓ Übergeben. Bei einem echten Provider heißt das: angenommen, noch nicht');
-    console.log('  zugestellt — die Zustellbestätigung käme per Status-Callback.');
+    console.log('  zugestellt — die Zustellung meldet der Status-Callback im Server-Log.');
   } catch (error) {
     if (error instanceof MessagingError) {
       console.error(`\n✗ Fehlgeschlagen: ${error.message}`);

@@ -83,6 +83,7 @@ const twilioTemplateSchema = z.object({
   TWILIO_CONTENT_SID_CUSTOMER_INCOMPLETE_ORDER: contentSidSchema,
   TWILIO_CONTENT_SID_OWNER_LOST_ORDER: contentSidSchema,
   TWILIO_CONTENT_SID_OWNER_UNDELIVERABLE: contentSidSchema,
+  TWILIO_CONTENT_SID_OWNER_CUSTOMER_REPLY: contentSidSchema,
 });
 
 const allowFreeformSchema = z.object({
@@ -157,6 +158,7 @@ function loadTwilioConfig(env: NodeJS.ProcessEnv, problems: string[]): TwilioCon
     customer_incomplete_order: templates.data.TWILIO_CONTENT_SID_CUSTOMER_INCOMPLETE_ORDER,
     owner_lost_order: templates.data.TWILIO_CONTENT_SID_OWNER_LOST_ORDER,
     owner_undeliverable: templates.data.TWILIO_CONTENT_SID_OWNER_UNDELIVERABLE,
+    owner_customer_reply: templates.data.TWILIO_CONTENT_SID_OWNER_CUSTOMER_REPLY,
   };
   return { ...toAccount(account.data), contentSids };
 }

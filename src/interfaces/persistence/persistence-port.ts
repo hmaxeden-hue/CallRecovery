@@ -8,7 +8,7 @@
  */
 
 import type { DeliveryReport, DeliveryTransition } from '../../core/delivery.js';
-import type { CallRecovery, Customer, RecoveryReason } from '../../core/types.js';
+import type { CallRecovery, Customer, CustomerReply, RecoveryReason } from '../../core/types.js';
 import type { MessagingFailureCode } from '../messaging/messaging-port.js';
 
 export type UpsertCustomerInput = {
@@ -56,10 +56,12 @@ export interface CustomerRepo {
   /** Creates the customer, or returns the existing one for that phone number. */
   upsertByPhone(input: UpsertCustomerInput): Promise<Customer>;
   findById(id: string): Promise<Customer | null>;
+  findByPhone(phone: string): Promise<Customer | null>;
 }
 
 export interface CallRecoveryRepo {
   findByCallId(callId: string): Promise<CallRecovery | null>;
+  findLatestByPhone(phone: string): Promise<CallRecovery | null>;
   /** @throws {RecoveryIdConflictError} when recoveryId is taken. */
   create(input: CreateRecoveryInput): Promise<CreateRecoveryResult>;
   /**
@@ -96,6 +98,8 @@ export interface CallRecoveryRepo {
     recoveryId: string,
     input: { state: 'sent' | 'failed' } | { state: 'due'; nextAttemptAt: string },
   ): Promise<void>;
+  /** The customer answered. Whatever message was still pending is now moot. */
+  markResumed(recoveryId: string): Promise<void>;
   /**
    * Applies `applyDeliveryReport` atomically.
    * Null transition: stale report. Null result: unknown recovery.
@@ -106,7 +110,21 @@ export interface CallRecoveryRepo {
   ): Promise<{ transition: DeliveryTransition | null } | null>;
 }
 
+export interface ReplyRepo {
+  /** False when a reply with this messageId is already stored. */
+  create(reply: CustomerReply): Promise<boolean>;
+  /** Atomic, like CallRecoveryRepo.claim. */
+  claim(messageId: string, input: { now: string; lockedUntil: string }): Promise<CustomerReply | null>;
+  listDue(now: string, limit: number): Promise<string[]>;
+  /** Counts the attempt and releases the lease. */
+  recordForward(
+    messageId: string,
+    input: { state: 'sent' | 'failed' } | { state: 'due'; nextAttemptAt: string },
+  ): Promise<void>;
+}
+
 export interface PersistencePort {
   customers: CustomerRepo;
   recoveries: CallRecoveryRepo;
+  replies: ReplyRepo;
 }

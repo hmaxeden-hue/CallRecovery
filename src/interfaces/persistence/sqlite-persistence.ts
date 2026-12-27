@@ -19,6 +19,7 @@ import { applyDeliveryReport } from '../../core/delivery.js';
 import type {
   CallRecovery,
   Customer,
+  CustomerReply,
   DeliveryStatus,
   OwnerAlertState,
   RecoveryReason,
@@ -32,6 +33,7 @@ import {
   type CreateRecoveryResult,
   type CustomerRepo,
   type PersistencePort,
+  type ReplyRepo,
   type UpsertCustomerInput,
 } from './persistence-port.js';
 
@@ -79,6 +81,22 @@ ALTER TABLE call_recoveries ADD COLUMN delivery_status TEXT
 ALTER TABLE call_recoveries ADD COLUMN delivery_updated_at TEXT;
 
 CREATE INDEX idx_call_recoveries_owner_alert ON call_recoveries(owner_alert);
+`,
+  `
+CREATE TABLE customer_replies (
+  message_id       TEXT PRIMARY KEY,
+  phone            TEXT NOT NULL,
+  recovery_id      TEXT REFERENCES call_recoveries(recovery_id),
+  text             TEXT NOT NULL,
+  media_count      INTEGER NOT NULL,
+  received_at      TEXT NOT NULL,
+  forward_state    TEXT NOT NULL CHECK (forward_state IN ('due', 'sent', 'failed')),
+  attempts         INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at  TEXT,
+  locked_until     TEXT
+);
+
+CREATE INDEX idx_customer_replies_forward_state ON customer_replies(forward_state);
 `,
 ];
 
@@ -129,6 +147,34 @@ type RecoveryRow = {
   delivery_status: DeliveryStatus | null;
   delivery_updated_at: string | null;
 };
+
+type ReplyRow = {
+  message_id: string;
+  phone: string;
+  recovery_id: string | null;
+  text: string;
+  media_count: number;
+  received_at: string;
+  forward_state: CustomerReply['forwardState'];
+  attempts: number;
+  next_attempt_at: string | null;
+  locked_until: string | null;
+};
+
+function toReply(row: ReplyRow): CustomerReply {
+  return {
+    messageId: row.message_id,
+    phone: row.phone,
+    recoveryId: row.recovery_id,
+    text: row.text,
+    mediaCount: row.media_count,
+    receivedAt: row.received_at,
+    forwardState: row.forward_state,
+    attempts: row.attempts,
+    nextAttemptAt: row.next_attempt_at,
+    lockedUntil: row.locked_until,
+  };
+}
 
 function toCustomer(row: CustomerRow): Customer {
   return { id: row.id, phone: row.phone, name: row.name, createdAt: row.created_at };
@@ -216,6 +262,13 @@ export class SqlitePersistence implements PersistencePort {
         .get(id);
       return row ? toCustomer(row) : null;
     },
+
+    findByPhone: async (phone: string): Promise<Customer | null> => {
+      const row = this.db
+        .prepare<[string], CustomerRow>('SELECT * FROM customers WHERE phone = ?')
+        .get(phone);
+      return row ? toCustomer(row) : null;
+    },
   };
 
   readonly recoveries: CallRecoveryRepo = {
@@ -223,6 +276,16 @@ export class SqlitePersistence implements PersistencePort {
       const row = this.db
         .prepare<[string], RecoveryRow>('SELECT * FROM call_recoveries WHERE call_id = ?')
         .get(callId);
+      return row ? toRecovery(row) : null;
+    },
+
+    findLatestByPhone: async (phone) => {
+      const row = this.db
+        .prepare<[string], RecoveryRow>(
+          `SELECT r.* FROM call_recoveries r JOIN customers c ON c.id = r.customer_id
+           WHERE c.phone = ? ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`,
+        )
+        .get(phone);
       return row ? toRecovery(row) : null;
     },
 
@@ -339,6 +402,17 @@ export class SqlitePersistence implements PersistencePort {
         .run(input.state, input.state === 'due' ? input.nextAttemptAt : null, recoveryId);
     },
 
+    markResumed: async (recoveryId) => {
+      this.requireRecovery(recoveryId);
+      this.db
+        .prepare<[string]>(
+          `UPDATE call_recoveries
+           SET status = 'resumed', next_attempt_at = NULL, locked_until = NULL
+           WHERE recovery_id = ? AND status IN ('pending', 'notified')`,
+        )
+        .run(recoveryId);
+    },
+
     applyDelivery: async (recoveryId, report) =>
       // The rule itself is a pure function in core; the transaction makes
       // read-decide-write atomic.
@@ -374,6 +448,53 @@ export class SqlitePersistence implements PersistencePort {
         .immediate(),
   };
 
+  readonly replies: ReplyRepo = {
+    create: async (reply) =>
+      this.db
+        .prepare(
+          `INSERT INTO customer_replies
+             (message_id, phone, recovery_id, text, media_count, received_at,
+              forward_state, attempts, next_attempt_at, locked_until)
+           VALUES (@messageId, @phone, @recoveryId, @text, @mediaCount, @receivedAt,
+                   @forwardState, @attempts, @nextAttemptAt, @lockedUntil)
+           ON CONFLICT(message_id) DO NOTHING`,
+        )
+        .run(reply).changes === 1,
+
+    claim: async (messageId, { now, lockedUntil }) => {
+      const row = this.db
+        .prepare<[{ messageId: string; now: string; lockedUntil: string }], ReplyRow>(
+          `UPDATE customer_replies SET locked_until = @lockedUntil
+           WHERE message_id = @messageId AND forward_state = 'due' AND ${UNLOCKED}
+           RETURNING *`,
+        )
+        .get({ messageId, now, lockedUntil });
+      return row ? toReply(row) : null;
+    },
+
+    listDue: async (now, limit) =>
+      this.db
+        .prepare<[{ now: string; limit: number }], { message_id: string }>(
+          `SELECT message_id FROM customer_replies
+           WHERE forward_state = 'due' AND ${UNLOCKED}
+             AND (next_attempt_at IS NULL OR next_attempt_at <= @now)
+           ORDER BY received_at LIMIT @limit`,
+        )
+        .all({ now, limit })
+        .map((row) => row.message_id),
+
+    recordForward: async (messageId, input) => {
+      const result = this.db
+        .prepare<[string, string | null, string]>(
+          `UPDATE customer_replies
+           SET forward_state = ?, next_attempt_at = ?, attempts = attempts + 1, locked_until = NULL
+           WHERE message_id = ?`,
+        )
+        .run(input.state, input.state === 'due' ? input.nextAttemptAt : null, messageId);
+      if (result.changes === 0) throw new Error(`Unknown reply: ${messageId}`);
+    },
+  };
+
   private findRecovery(recoveryId: string): CallRecovery | null {
     const row = this.db
       .prepare<[string], RecoveryRow>('SELECT * FROM call_recoveries WHERE recovery_id = ?')
@@ -403,6 +524,14 @@ export class SqlitePersistence implements PersistencePort {
       .prepare<[], RecoveryRow>('SELECT * FROM call_recoveries ORDER BY created_at')
       .all();
     return rows.map(toRecovery);
+  }
+
+  /** Read model for the report script and tests. */
+  listReplies(): CustomerReply[] {
+    return this.db
+      .prepare<[], ReplyRow>('SELECT * FROM customer_replies ORDER BY received_at')
+      .all()
+      .map(toReply);
   }
 
   close(): void {

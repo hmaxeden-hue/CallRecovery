@@ -28,7 +28,8 @@ export type TemplateKey =
   | 'customer_missed_call'
   | 'customer_incomplete_order'
   | 'owner_lost_order'
-  | 'owner_undeliverable';
+  | 'owner_undeliverable'
+  | 'owner_customer_reply';
 
 export type MessageTemplate = {
   key: TemplateKey;
@@ -61,6 +62,14 @@ export type UndeliverableMessageContext = {
   phone: string;
   recoveryId: string;
   code: MessagingFailureCode;
+};
+
+export type ReplyMessageContext = {
+  phone: string;
+  name?: string | null;
+  recoveryId: string | null;
+  text: string;
+  mediaCount: number;
 };
 
 const REASON_LABELS: Record<RecoveryReason, string> = {
@@ -188,5 +197,53 @@ export function ownerUndeliverableTemplate(ctx: UndeliverableMessageContext): Me
     key: 'owner_undeliverable',
     language: TEMPLATE_LANGUAGE,
     variables: [ctx.phone, ctx.recoveryId, failureLabel(ctx.code)],
+  };
+}
+
+// ─── Owner: the customer answered ────────────────────────────────────────────
+
+/** An approved WhatsApp body may hold 1024 characters in total. */
+const MAX_REPLY_LENGTH = 700;
+
+/**
+ * The reply as a single template variable: line breaks are not allowed there,
+ * but in an order they separate items, so they become " / ". Never empty,
+ * because WhatsApp rejects empty variables.
+ */
+export function replyExcerpt(text: string, mediaCount: number): string {
+  const lines = text
+    .split(/[\r\n]+/)
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter((line) => line !== '');
+  const joined = lines.join(' / ');
+  const shortened =
+    joined.length > MAX_REPLY_LENGTH ? `${joined.slice(0, MAX_REPLY_LENGTH)}… (gekürzt)` : joined;
+
+  const media =
+    mediaCount > 0 ? `[${mediaCount} ${mediaCount === 1 ? 'Anhang' : 'Anhänge'}, siehe Twilio]` : '';
+  return [shortened, media].filter((part) => part !== '').join(' ') || '(ohne Text)';
+}
+
+export function ownerReplyMessage(ctx: ReplyMessageContext): string {
+  return [
+    '💬 Kunde hat geantwortet',
+    `Nummer: ${ctx.phone}`,
+    `Name: ${displayName(ctx.name)}`,
+    `Referenz: ${ctx.recoveryId ?? 'keine'}`,
+    `Nachricht: ${replyExcerpt(ctx.text, ctx.mediaCount)}`,
+    'Bitte beim Kunden melden.',
+  ].join('\n');
+}
+
+export function ownerReplyTemplate(ctx: ReplyMessageContext): MessageTemplate {
+  return {
+    key: 'owner_customer_reply',
+    language: TEMPLATE_LANGUAGE,
+    variables: [
+      ctx.phone,
+      displayName(ctx.name),
+      ctx.recoveryId ?? 'keine',
+      replyExcerpt(ctx.text, ctx.mediaCount),
+    ],
   };
 }

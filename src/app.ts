@@ -9,6 +9,7 @@ import { randomInt } from 'node:crypto';
 import { loadConfigOrExit, type AppConfig } from './config.js';
 import { createRecoveryIdFactory } from './core/recovery-id.js';
 import { RecoveryService } from './core/recovery-service.js';
+import { ReplyService } from './core/reply-service.js';
 import type { Logger } from './core/types.js';
 import { createConsoleLogger } from './logger.js';
 import type { MessagingAdapter } from './interfaces/messaging/messaging-port.js';
@@ -19,6 +20,7 @@ import { SqlitePersistence } from './interfaces/persistence/sqlite-persistence.j
 export type App = {
   config: AppConfig;
   service: RecoveryService;
+  replies: ReplyService;
   persistence: SqlitePersistence;
   messaging: MessagingAdapter;
   logger: Logger;
@@ -37,7 +39,7 @@ function createMessaging(config: AppConfig, logger: Logger): MessagingAdapter {
         logger.warn('twilio sandbox mode: free-form text, reaches joined test numbers only');
       }
       if (!config.publicBaseUrl) {
-        logger.warn('PUBLIC_BASE_URL is not set: failed deliveries will go unnoticed');
+        logger.warn('PUBLIC_BASE_URL is not set: failed deliveries and customer replies will go unnoticed');
       }
       return createTwilioMessaging(config.twilio, {
         logger,
@@ -76,6 +78,14 @@ export function createApp(config: AppConfig = loadConfigOrExit()): App {
     logger,
   });
 
+  const replies = new ReplyService({
+    persistence,
+    messaging,
+    now: () => new Date().toISOString(),
+    ownerPhone: config.ownerPhone,
+    logger,
+  });
+
   logger.info('app wired', {
     provider: config.whatsappProvider,
     database: config.databasePath,
@@ -85,6 +95,7 @@ export function createApp(config: AppConfig = loadConfigOrExit()): App {
   return {
     config,
     service,
+    replies,
     persistence,
     messaging,
     logger,

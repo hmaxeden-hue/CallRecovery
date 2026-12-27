@@ -38,6 +38,7 @@ describe('migrations', () => {
       expect(persistence.listRecoveries()).toMatchObject([
         { recoveryId: 'R-7F3K', status: 'notified', attempts: 0, failureCode: null, ownerAlert: null },
       ]);
+      expect(persistence.listReplies()).toEqual([]);
       persistence.close();
     }
   });

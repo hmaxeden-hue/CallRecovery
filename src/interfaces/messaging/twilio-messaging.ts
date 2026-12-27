@@ -29,6 +29,9 @@ export const TWILIO_API_BASE = 'https://api.twilio.com/2010-04-01';
 /** Where Twilio posts delivery reports, relative to PUBLIC_BASE_URL. */
 export const TWILIO_STATUS_PATH = '/webhooks/twilio/status';
 
+/** Where Twilio posts customer replies. Entered by hand in the Twilio console. */
+export const TWILIO_REPLY_PATH = '/webhooks/twilio/reply';
+
 /**
  * Twilio's shared sandbox sender. It only reaches people who texted it a join
  * code, which is what makes it safe to allow free-form text for it — and only

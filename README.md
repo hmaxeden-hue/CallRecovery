@@ -4,7 +4,9 @@ Kein verpasster Anruf soll mehr zu einer verlorenen Bestellung führen.
 
 Ein Vapi-Voice-Agent nimmt Anrufe entgegen. Endet ein Anruf ohne abgeschlossene
 Bestellung, schickt dieser Dienst dem Anrufer automatisch eine WhatsApp-Nachricht
-mit einer kurzen Referenz (`R-7F3K`) und benachrichtigt den Betreiber. Alles
+mit einer kurzen Referenz (`R-7F3K`) und benachrichtigt den Betreiber. Kommt die
+Nachricht nicht an, bittet er den Betreiber um einen Rückruf. Antwortet der Kunde,
+leitet er die Antwort weiter. Alles
 lokal-first: SQLite-Datei, keine Cloud-Abhängigkeit, kein Framework-Ballast.
 
 Bewusst schmal gehalten: nur der Teil mit dem messbaren ROI, dafür produktiv
@@ -18,7 +20,7 @@ Voraussetzung: Node.js ≥ 20 (getestet mit 22).
 ```bash
 npm install
 cp .env.example .env      # ausfüllen, siehe unten
-npm test                  # 145 Tests
+npm test
 npm run dev               # Server auf http://localhost:3000
 ```
 
@@ -37,9 +39,10 @@ einmal — nicht eines pro Neustart.
 | `DATABASE_PATH` | nein | `./data/recovery.sqlite` | SQLite-Datei, Verzeichnis wird angelegt |
 | `PORT` | nein | `3000` | HTTP-Port |
 | `TIMEZONE` | nein | `Europe/Zurich` | Zeitzone für Uhrzeiten in der Owner-Meldung |
+| `PUBLIC_BASE_URL` | nein, für echten Betrieb nötig | — | öffentliche https-Adresse ohne Pfad; ohne sie bleiben fehlgeschlagene Zustellungen und Kundenantworten unbemerkt |
 
-Mit `WHATSAPP_PROVIDER=twilio` kommen sieben weitere Pflichtvariablen dazu
-(`TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM` und vier
+Mit `WHATSAPP_PROVIDER=twilio` kommen acht weitere Pflichtvariablen dazu
+(`TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM` und fünf
 `TWILIO_CONTENT_SID_*`). Sie werden im selben Durchgang geprüft — ein frisches
 Setup sieht alle fehlenden Werte auf einmal, nicht einen pro Neustart.
 
@@ -55,6 +58,7 @@ Setup sieht alle fehlenden Werte auf einmal, nicht einen pro Neustart.
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run build` / `npm start` | Kompilieren und kompiliert starten |
 | `npm run simulate` | End-to-End ohne HTTP (siehe unten) |
+| `npm run report` | Übersicht der letzten 30 Tage, Rückrufliste und Antworten (`-- --days 7`) |
 | `npm run send-test` | Eine echte Nachricht über den konfigurierten Provider |
 
 ## Ausprobieren
@@ -139,8 +143,46 @@ Bewusst danach gewählt, wie Vapi darauf reagiert:
 | `200` | benachrichtigt, Duplikat, übersprungen, ignorierter Nachrichtentyp | kein Retry |
 | `401` | Secret fehlt oder falsch | kein Retry |
 | `400` | kaputtes JSON oder nicht mappbares Payload | Retry hilft nicht |
-| `503` | Kunde vorübergehend nicht erreichbar | Retry erwünscht — wir sind idempotent |
+| `503` | Kunde vorübergehend nicht erreichbar | Retry schadet nicht, wir wiederholen auch selbst |
+| `200` | derselbe Anruf wird gerade verarbeitet (`in_progress`) | kein Retry |
 | `200` | Kunde dauerhaft nicht erreichbar (`send_rejected`) | Retry zwecklos, Owner wurde informiert |
+
+## Vapi einrichten
+
+- **Server-URL** des Assistants: `<PUBLIC_BASE_URL>/webhooks/vapi`.
+- **Secret:** In Vapi unter Integrations → Server Configuration ein Custom
+  Credential vom Typ Bearer Token anlegen, Header Name `X-Vapi-Secret`, «Include
+  Bearer Prefix» aus, als Token der Wert von `VAPI_WEBHOOK_SECRET`. Das ältere
+  Inline-Feld «Server URL Secret» schickt denselben Header.
+- **Bestelldaten:** Eine Structured Output vom Typ Objekt mit `orderCompleted`
+  (boolean), `callerName` (string) und den Bestellpositionen anlegen. Gelesen
+  werden `artifact.structuredOutputs` und das ältere `analysis.structuredData`.
+  Fehlt `orderCompleted`, gilt die Bestellung als nicht abgeschlossen.
+
+Vapi schickt den End-of-Call-Report standardmässig **genau einmal**
+(`server.backoffPlan.maxRetries` ist 0). War der Dienst in dem Moment nicht
+erreichbar, ist der Anruf verloren. Für den echten Betrieb deshalb über die
+Vapi-API einen `backoffPlan` setzen.
+
+## WhatsApp testen, bevor die Vorlagen freigegeben sind
+
+Die Twilio-Sandbox kennt unsere Vorlagen nicht. `TWILIO_ALLOW_FREEFORM=true`
+schickt deshalb den fertigen Text statt einer Vorlage.
+
+1. In der Twilio-Konsole unter Messaging → Try it out die WhatsApp-Sandbox öffnen
+   und den Join-Code vom eigenen Handy an `+1 415 523 8886` schicken.
+2. Den Sandbox-Block aus `.env.example` übernehmen, `OWNER_PHONE` auf die eigene
+   Nummer setzen.
+3. `npm run send-test -- --to +41…`
+
+Für den ganzen Weg zusätzlich `npx ngrok http 3000` starten, die Adresse als
+`PUBLIC_BASE_URL` eintragen und in den Sandbox-Einstellungen bei «When a message
+comes in» `<PUBLIC_BASE_URL>/webhooks/twilio/reply` (POST) angeben.
+
+Grenzen der Sandbox: Freitext geht nur 24 Stunden nach der letzten Nachricht vom
+Handy, der Beitritt läuft nach drei Tagen ab, und es geht eine Nachricht alle drei
+Sekunden durch. Der Modus startet nur mit der Sandbox-Nummer als Absender und nie
+mit `NODE_ENV=production`.
 
 ## WhatsApp scharfschalten
 
@@ -189,7 +231,17 @@ Fehler: {{3}}
 Bitte den Kunden manuell zurückrufen.
 ```
 
-Templates 2–4 sind klar *Utility*. Template 1 kann als *Marketing* eingestuft
+**5. `owner_kundenantwort_de`** → `TWILIO_CONTENT_SID_OWNER_CUSTOMER_REPLY`
+```
+💬 Kunde hat geantwortet
+Nummer: {{1}}
+Name: {{2}}
+Referenz: {{3}}
+Nachricht: {{4}}
+Bitte beim Kunden melden.
+```
+
+Templates 2–5 sind klar *Utility*. Template 1 kann als *Marketing* eingestuft
 werden, weil es zu einer neuen Bestellung einlädt. Falls das stört, diese
 Variante zusätzlich einreichen — sie bindet die Nachricht an ein konkretes
 Ereignis statt an ein Angebot:
@@ -211,14 +263,27 @@ npm run send-test -- --owner                                        # an OWNER_P
 ```
 
 Mit `WHATSAPP_PROVIDER=stub` wird nur geloggt — der Befehl ist also auch ohne
-Credentials gefahrlos. In der Twilio-Sandbox muss die Zielnummer vorher einmalig
-den Join-Code an die Sandbox-Nummer schicken; das ist Twilios Opt-in, kein Fehler.
+Credentials gefahrlos.
 
-### Was ein erfolgreicher Versand bedeutet
+### Angenommen heißt nicht zugestellt
 
-Ein `201 Created` von Twilio heißt **angenommen**, nicht **zugestellt**. Die
-Zustellbestätigung käme über einen Status-Callback, der bewusst noch nicht
-gebaut ist.
+Ein `201 Created` von Twilio heißt nur: angenommen. Ob die Nachricht ankam, meldet
+Twilio später an `/webhooks/twilio/status`. Die Adresse schicken wir bei jeder
+Nachricht mit, in der Konsole ist dafür nichts einzustellen. Meldet Twilio einen
+Fehler, wird die Recovery geschlossen und der Owner um einen Rückruf gebeten.
+
+### Kundenantworten
+
+Unsere Nachrichten bitten um eine Antwort, aber hinter der Absendernummer liegt
+kein Handy, auf dem sie jemand sähe. Deshalb in der Twilio-Konsole beim
+WhatsApp-Sender als Webhook für eingehende Nachrichten
+`<PUBLIC_BASE_URL>/webhooks/twilio/reply` (POST) eintragen. Jede Antwort wird
+gespeichert und an den Owner weitergeleitet, die Recovery wird `resumed`. Der Text
+wird nicht interpretiert, eine automatische Antwort gibt es nicht. Bilder und
+Sprachnachrichten werden nur gezählt; ansehen kann man sie in der Twilio-Konsole.
+
+Beide Routen prüfen `X-Twilio-Signature`. Kommt im Log «rejected», passen
+`PUBLIC_BASE_URL` oder `TWILIO_AUTH_TOKEN` nicht.
 
 ### Fehlerbehandlung
 
@@ -227,8 +292,12 @@ gebaut ist.
 | transient | 429, 5xx, Timeout, Netzfehler | bleibt `pending` | `503`, Retry erwünscht |
 | permanent | Nummer nicht bei WhatsApp, Template nicht frei, 401 | wird `closed` | `200`, Retry zwecklos |
 
-Transiente Fehler werden im Adapter bis zu dreimal mit Exponential-Backoff und
-Jitter wiederholt; ein `Retry-After` des Providers schlägt die eigene Kurve.
+Transiente Fehler werden im Adapter bis zu dreimal kurz hintereinander wiederholt.
+Reicht das nicht, versucht es der Server selbst weiter, nach 1, 2, 4, 8 und dann
+alle 15 Minuten, auch nach einem Neustart. Nach zwei Stunden bekommt der Kunde
+nichts mehr: «Wir haben Ihren Anruf verpasst» wirkt am nächsten Morgen seltsam.
+Dann wird der Owner um einen Rückruf gebeten. Scheitert auch diese Meldung, wird
+sie einen Tag lang wiederholt und steht in `npm run report`.
 
 Bei einem **permanenten** Fehler bekommt der Owner Template 4 mit der Bitte um
 Rückruf. Ohne das würde genau der häufigste Fall — Nummer ohne WhatsApp — den
@@ -245,12 +314,17 @@ src/
     messages.ts             # deutsche Templates, reine Funktionen
     phone.ts                # E.164-Normalisierung
     recovery-id.ts          # "R-7F3K"-Generator
-    recovery-service.ts     # decide() pur + handle() Orchestrierung
+    recovery-service.ts     # decide() pur + handle(), retryDue(), recordDelivery()
+    reply-service.ts        # Kundenantworten speichern und weiterleiten
+    delivery.ts             # Wartezeiten, Fristen, Regeln für Zustellberichte
   interfaces/
     intake/
       vapi-webhook.ts       # HTTP-Route
       vapi-signature.ts     # Shared Secret / HMAC, timing-safe
       vapi-mapping.ts       # rohes Vapi-Payload -> IncomingCallEvent
+      twilio-signature.ts   # X-Twilio-Signature
+      twilio-status-webhook.ts # Zustellberichte
+      twilio-reply-webhook.ts  # Kundenantworten
     messaging/
       messaging-port.ts     # MessagingAdapter + MessagingError
       retry.ts              # Backoff mit Jitter
@@ -263,6 +337,7 @@ src/
       in-memory-persistence.ts
   config.ts                 # ENV via Zod
   app.ts                    # Wiring — die einzige Stelle, die Adapter kennt
+  retry-loop.ts             # Zeitgeber für die Wiederholungen
   server.ts                 # HTTP-Bootstrap
 ```
 
@@ -284,21 +359,35 @@ call_recoveries
   recovery_id (PK, "R-7F3K"), customer_id, call_id (UNIQUE),
   reason ("missed_call" | "incomplete_order"),
   status ("pending" | "notified" | "resumed" | "closed"),
-  partial_order (JSON), created_at, notified_at
+  partial_order (JSON), created_at, notified_at, call_ended_at,
+  failure_code, attempts, next_attempt_at, locked_until,
+  owner_alert ("due" | "sent" | "failed"),
+  delivery_status ("sent" | "delivered" | "read" | "failed"), delivery_updated_at
+
+customer_replies
+  message_id (PK), phone, recovery_id, text, media_count, received_at,
+  forward_state ("due" | "sent" | "failed"), attempts, next_attempt_at, locked_until
 ```
 
-Das Schema wird beim Start idempotent angelegt, ein Migrations-Framework gibt es
-in Phase 1 nicht.
+Änderungen am Schema stehen als Liste in `MIGRATIONS` (`sqlite-persistence.ts`) und
+laufen beim Start, gezählt über `PRAGMA user_version`. Bestehende Datenbanken werden
+übernommen. Einträge nie ändern, nur neue anhängen.
 
 ### Idempotenz
 
-Vapi wiederholt Webhooks. `call_id` ist deshalb `UNIQUE` — der Constraint, nicht
+Vapi kann Webhooks wiederholen. `call_id` ist deshalb `UNIQUE` — der Constraint, nicht
 ein vorheriges `SELECT`, ist die Garantie, auch wenn zwei Retries gleichzeitig
 eintreffen.
 
-Ein Datensatz auf `pending` bedeutet: der Kunde wurde nachweislich **nicht**
-erreicht. Ein erneuter Webhook holt den Versand dann nach, unter derselben
-Referenz. Jeder andere Status führt zu `duplicate` ohne weiteren Versand.
+Ein Datensatz auf `pending` schuldet dem Kunden noch eine Nachricht. Der
+Zeitgeber oder ein erneuter Webhook holt den Versand nach, unter derselben
+Referenz. Damit nie beide gleichzeitig senden, nimmt sich der Sender den Datensatz
+vorher per `locked_until` für zwei Minuten. Jeder andere Status führt zu
+`duplicate` ohne weiteren Versand.
+
+Eine Doppelnachricht bleibt in einem Fall möglich: Der Prozess stirbt zwischen
+Annahme durch Twilio und dem Speichern, oder Twilio nimmt an, antwortet aber nicht
+rechtzeitig. Das ist gewollt, eine verlorene Bestellung wäre teurer.
 
 Die Kundennachricht geht vor der Owner-Meldung raus. Scheitert die Owner-Meldung,
 bleibt die Recovery trotzdem `notified` (`ownerNotified: false` im Log) — ein
@@ -308,10 +397,10 @@ erreichter Kunde wird nicht wegen einer fehlgeschlagenen internen Notiz verworfe
 
 Bewusst ausgeklammert, die Ports bleiben offen:
 
+- Ruft jemand mehrmals kurz nacheinander an, bekommt er pro Anruf eine Nachricht
 - vollständige Vapi-Agent-Konfiguration
 - Order-Placement-Workflow
-- Resume-Konversation (Kundenantwort verarbeiten)
+- automatische Antwort an den Kunden, Bestellung aus der Antwort auslesen
 - Meta Cloud API als zweiter Provider (eine Datei, eine Zeile im Wiring)
-- Zustellstatus-Callbacks (`sent`/`delivered`/`read`/`failed`)
 - Airtable-Persistenz
 - Dashboard / UI

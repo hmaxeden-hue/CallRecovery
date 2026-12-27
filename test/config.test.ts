@@ -58,6 +58,7 @@ describe('loadConfig', () => {
       TWILIO_CONTENT_SID_CUSTOMER_INCOMPLETE_ORDER: 'HX2',
       TWILIO_CONTENT_SID_OWNER_LOST_ORDER: 'HX3',
       TWILIO_CONTENT_SID_OWNER_UNDELIVERABLE: 'HX4',
+      TWILIO_CONTENT_SID_OWNER_CUSTOMER_REPLY: 'HX5',
     };
 
     it('builds the twilio config with a content sid per template key', () => {
@@ -70,6 +71,7 @@ describe('loadConfig', () => {
           customer_incomplete_order: 'HX2',
           owner_lost_order: 'HX3',
           owner_undeliverable: 'HX4',
+          owner_customer_reply: 'HX5',
         },
       });
     });
