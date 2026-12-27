@@ -30,6 +30,7 @@ const count = (test: (recovery: (typeof recoveries)[number]) => boolean) =>
 
 console.log(`\nVerpasste Bestellungen, letzte ${days} Tage\n`);
 console.log(`${count(() => true)}  Anrufe ohne abgeschlossene Bestellung`);
+console.log(`${count((r) => r.repeatOf !== null)}  davon erneute Anrufe, ohne zweite WhatsApp`);
 console.log(`${count((r) => r.notifiedAt !== null)}  WhatsApp vom Anbieter angenommen`);
 console.log(
   `${count((r) => r.deliveryStatus === 'delivered' || r.deliveryStatus === 'read')}  davon nachweislich zugestellt`,
@@ -39,7 +40,12 @@ console.log(`${count((r) => r.status === 'resumed')}  Kunde hat geantwortet`);
 console.log(`${count((r) => r.status === 'pending')}  Versand noch offen`);
 console.log(`${count((r) => r.status === 'closed')}  nicht zustellbar`);
 
-const callBack = recoveries.filter((r) => r.failureCode !== null && r.status === 'closed');
+// Undeliverable ones, plus repeat callers the owner has not been told about.
+const callBack = recoveries.filter(
+  (r) =>
+    (r.failureCode !== null && r.status === 'closed') ||
+    (r.repeatOf !== null && r.ownerAlert !== 'sent'),
+);
 const time = new Intl.DateTimeFormat('de-CH', {
   timeZone: config.timeZone,
   dateStyle: 'short',
@@ -51,7 +57,7 @@ if (callBack.length > 0) {
   for (const r of callBack) {
     console.log(
       `  ${r.recoveryId}  ${r.phone}  ${r.name ?? 'unbekannt'}  ` +
-        `${time.format(new Date(r.callEndedAt ?? r.createdAt))}  ${failureLabel(r.failureCode ?? 'unknown')}` +
+        `${time.format(new Date(r.callEndedAt ?? r.createdAt))}  ${r.repeatOf === null ? failureLabel(r.failureCode ?? 'unknown') : 'Ruft erneut an'}` +
         (r.ownerAlert === 'sent' ? '' : '  (Owner-Meldung noch nicht angekommen)'),
     );
   }

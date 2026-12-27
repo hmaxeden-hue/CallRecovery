@@ -85,6 +85,7 @@ describe('POST /webhooks/twilio/status', () => {
       generateRecoveryId: () => 'R-7F3K',
       ownerPhone: '+41790000000',
       timeZone: 'Europe/Zurich',
+      customerCooldownMs: 60 * 60_000,
     });
     await service.handle({
       callId: 'call-1',

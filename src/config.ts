@@ -61,6 +61,10 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   TIMEZONE: timeZoneSchema.default('Europe/Zurich'),
   PUBLIC_BASE_URL: publicBaseUrlSchema,
+  CUSTOMER_COOLDOWN_MINUTES: z.preprocess(
+    emptyAsUnset,
+    z.coerce.number().int().min(0).max(1440).default(60),
+  ),
 });
 
 /** Content SIDs are template ids from the Twilio Content Template Builder. */
@@ -102,6 +106,8 @@ export type AppConfig = {
   databasePath: string;
   port: number;
   timeZone: string;
+  /** No second WhatsApp to the same caller within this time. 0 = off. */
+  customerCooldownMinutes: number;
   /** Public https origin, no trailing slash. Needed for delivery reports. */
   publicBaseUrl?: string;
   /** Present exactly when whatsappProvider is "twilio". */
@@ -193,6 +199,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     databasePath: parsed.DATABASE_PATH,
     port: parsed.PORT,
     timeZone: parsed.TIMEZONE,
+    customerCooldownMinutes: parsed.CUSTOMER_COOLDOWN_MINUTES,
     ...(parsed.PUBLIC_BASE_URL ? { publicBaseUrl: parsed.PUBLIC_BASE_URL } : {}),
     ...(twilio ? { twilio } : {}),
   };

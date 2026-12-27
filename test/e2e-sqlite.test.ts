@@ -56,6 +56,7 @@ describe('end-to-end on SQLite', () => {
       generateRecoveryId: () => ids.shift() ?? 'R-ZZZZ',
       ownerPhone: OWNER_PHONE,
       timeZone: 'Europe/Zurich',
+      customerCooldownMs: 60 * 60_000,
     });
   });
 
@@ -108,6 +109,7 @@ describe('end-to-end on SQLite', () => {
       generateRecoveryId: () => 'R-4TX8',
       ownerPhone: OWNER_PHONE,
       timeZone: 'Europe/Zurich',
+      customerCooldownMs: 60 * 60_000,
     });
 
     const result = await failing.handle(callEvent({ callId: 'undeliverable-1' }));
@@ -153,6 +155,7 @@ describe('end-to-end on SQLite', () => {
       generateRecoveryId: () => 'R-4TX8',
       ownerPhone: OWNER_PHONE,
       timeZone: 'Europe/Zurich',
+      customerCooldownMs: 60 * 60_000,
     });
 
     const result = await restarted.handle(callEvent());

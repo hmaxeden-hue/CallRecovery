@@ -63,6 +63,7 @@ describe.each<[string, () => Persistence]>([
       generateRecoveryId: () => ids.shift() ?? 'R-ZZZZ',
       ownerPhone: '+41790000000',
       timeZone: 'Europe/Zurich',
+      customerCooldownMs: 60 * 60_000,
     });
   });
 
@@ -193,6 +194,107 @@ describe.each<[string, () => Persistence]>([
     release();
     expect(await first).toMatchObject({ outcome: 'notified' });
     expect(messaging.customerMessages).toHaveLength(1);
+  });
+
+  describe('a caller who redials', () => {
+    const again = (callId: string, extra = {}) => service.handle({ ...event, callId, ...extra });
+    const rows = () => persistence.listRecoveries();
+
+    it('gets one message, while the owner hears about every call', async () => {
+      await service.handle(event);
+      advance(5 * MINUTE);
+      const second = await again('call-2', { endedAt: now });
+
+      expect(second).toEqual({
+        outcome: 'repeat_call',
+        recoveryId: 'R-9QB2',
+        repeatOf: 'R-7F3K',
+        ownerNotified: true,
+      });
+      expect(messaging.customerMessages).toHaveLength(1);
+      expect(messaging.ownerMessages).toHaveLength(2);
+      // Same approved template, and the reference the customer knows.
+      expect(messaging.ownerMessages[1]?.template).toMatchObject({
+        key: 'owner_lost_order',
+        variables: ['+41791234567', 'Meier', 'Verpasster Anruf (ruft erneut an)', 'R-7F3K', '14:38'],
+      });
+      expect(rows()[1]).toMatchObject({
+        status: 'notified',
+        notifiedAt: null,
+        repeatOf: 'R-7F3K',
+        ownerAlert: 'sent',
+      });
+
+      expect(await again('call-2')).toMatchObject({ outcome: 'duplicate' });
+      advance(30 * MINUTE);
+      expect(await service.retryDue()).toBe(0);
+      expect(messaging.ownerMessages).toHaveLength(2);
+    });
+
+    it('is messaged again an hour after the last message, not the last call', async () => {
+      await service.handle(event);
+      advance(40 * MINUTE);
+      expect(await again('call-2')).toMatchObject({ outcome: 'repeat_call' });
+      advance(21 * MINUTE);
+      expect(await again('call-3')).toMatchObject({ outcome: 'notified' });
+      expect(messaging.customerMessages).toHaveLength(2);
+    });
+
+    it('does not lose the call when the owner message fails', async () => {
+      await service.handle(event);
+      messaging.failOwner = outage();
+      expect(await again('call-2')).toMatchObject({ outcome: 'repeat_call', ownerNotified: false });
+      expect(rows()[1]?.ownerAlert).toBe('due');
+
+      messaging.failOwner = null;
+      messaging.sent.length = 0;
+      advance(15 * MINUTE);
+      await service.retryDue();
+      expect(messaging.sent.map((message) => message.template.key)).toEqual(['owner_lost_order']);
+      expect(rows()[1]?.ownerAlert).toBe('sent');
+    });
+
+    it('is messaged again when the first message never arrived', async () => {
+      await service.handle(event);
+      await report('failed', { failureCode: 'unknown' });
+      expect(await again('call-2')).toMatchObject({ outcome: 'notified' });
+    });
+
+    it('gets one message after an outage that swallowed several', async () => {
+      messaging.failCustomer = outage();
+      await service.handle(event);
+      await again('call-2');
+      messaging.failCustomer = null;
+      advance(MINUTE);
+      await service.retryDue();
+
+      expect(messaging.customerMessages).toHaveLength(1);
+      expect(messaging.ownerMessages).toHaveLength(2);
+      expect(rows().filter((r) => r.repeatOf !== null)).toHaveLength(1);
+    });
+
+    it('does not silence other callers', async () => {
+      await service.handle(event);
+      expect(await again('call-2', { fromPhone: '+41791112233' })).toMatchObject({
+        outcome: 'notified',
+      });
+    });
+
+    it('is messaged every time with the cooldown off', async () => {
+      const ids = ['R-AAAA', 'R-BBBB'];
+      const off = new RecoveryService({
+        persistence,
+        messaging,
+        now: () => now,
+        generateRecoveryId: () => ids.shift() ?? 'R-ZZZZ',
+        ownerPhone: '+41790000000',
+        timeZone: 'Europe/Zurich',
+        customerCooldownMs: 0,
+      });
+      await off.handle(event);
+      expect(await off.handle({ ...event, callId: 'call-2' })).toMatchObject({ outcome: 'notified' });
+      expect(messaging.customerMessages).toHaveLength(2);
+    });
   });
 
   describe('recordDelivery', () => {

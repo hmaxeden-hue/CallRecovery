@@ -29,6 +29,11 @@ function describe(result: HandleResult): string {
       return `übersprungen (${result.decision.action === 'skip' ? result.decision.skipReason : '-'})`;
     case 'duplicate':
       return `Duplikat — ${result.recoveryId} steht bereits auf "${result.status}", kein erneuter Versand`;
+    case 'repeat_call':
+      return (
+        `${result.recoveryId}: ruft erneut an, Kunde hat die Nachricht zu ${result.repeatOf} schon, ` +
+        (result.ownerNotified ? 'nur Owner benachrichtigt' : 'Owner-Meldung wird wiederholt')
+      );
     case 'in_progress':
       return `${result.recoveryId} wird gerade verarbeitet, kein zweiter Versand`;
     case 'notified':

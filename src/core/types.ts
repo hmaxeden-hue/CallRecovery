@@ -89,6 +89,13 @@ export type CallRecovery = {
   /** Null until the first delivery report. */
   deliveryStatus: DeliveryStatus | null;
   deliveryUpdatedAt: string | null;
+  /**
+   * Set when the caller had just been messaged about an earlier call: the
+   * reference that message quoted. The customer hears nothing new, the owner
+   * does. `status` is "notified" because nothing is owed to the customer, and
+   * `notifiedAt` stays null because this call produced no message.
+   */
+  repeatOf: string | null;
 };
 
 /**
@@ -112,6 +119,8 @@ export type HandleResult =
       /** False when the customer was reached but the owner notification failed. */
       ownerNotified: boolean;
     }
+  /** Called again shortly after our message; only the owner was told. */
+  | { outcome: 'repeat_call'; recoveryId: string; repeatOf: string; ownerNotified: boolean }
   /** Temporary failure: the recovery stays `pending` and `retryDue()` finishes it. */
   | { outcome: 'send_failed'; recoveryId: string; error: string }
   /**

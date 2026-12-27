@@ -17,6 +17,7 @@ describe('loadConfig', () => {
       databasePath: './data/recovery.sqlite',
       port: 3000,
       timeZone: 'Europe/Zurich',
+      customerCooldownMinutes: 60,
     });
   });
 
@@ -98,6 +99,16 @@ describe('loadConfig', () => {
         loadConfig({ ...twilioEnv, TWILIO_CONTENT_SID_OWNER_LOST_ORDER: 'MG123' }),
       ).toThrow(/HX/);
     });
+  });
+
+  it('takes a cooldown in minutes, and 0 to turn it off', () => {
+    const minutes = (value: string) =>
+      loadConfig({ ...validEnv, CUSTOMER_COOLDOWN_MINUTES: value }).customerCooldownMinutes;
+    expect(minutes('')).toBe(60);
+    expect(minutes('0')).toBe(0);
+    expect(minutes('15')).toBe(15);
+    expect(() => minutes('-5')).toThrow(/CUSTOMER_COOLDOWN_MINUTES/);
+    expect(() => minutes('bald')).toThrow(/CUSTOMER_COOLDOWN_MINUTES/);
   });
 
   describe('PUBLIC_BASE_URL', () => {

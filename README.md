@@ -39,6 +39,7 @@ einmal — nicht eines pro Neustart.
 | `DATABASE_PATH` | nein | `./data/recovery.sqlite` | SQLite-Datei, Verzeichnis wird angelegt |
 | `PORT` | nein | `3000` | HTTP-Port |
 | `TIMEZONE` | nein | `Europe/Zurich` | Zeitzone für Uhrzeiten in der Owner-Meldung |
+| `CUSTOMER_COOLDOWN_MINUTES` | nein | `60` | Sperrfrist: so lange nach einer WhatsApp bekommt derselbe Anrufer keine zweite; `0` schaltet sie aus |
 | `PUBLIC_BASE_URL` | nein, für echten Betrieb nötig | — | öffentliche https-Adresse ohne Pfad; ohne sie bleiben fehlgeschlagene Zustellungen und Kundenantworten unbemerkt |
 
 Mit `WHATSAPP_PROVIDER=twilio` kommen acht weitere Pflichtvariablen dazu
@@ -285,6 +286,17 @@ Sprachnachrichten werden nur gezählt; ansehen kann man sie in der Twilio-Konsol
 Beide Routen prüfen `X-Twilio-Signature`. Kommt im Log «rejected», passen
 `PUBLIC_BASE_URL` oder `TWILIO_AUTH_TOKEN` nicht.
 
+### Mehrfachanrufe
+
+Wer niemanden erreicht, ruft oft gleich nochmals an. Innerhalb von 60 Minuten nach
+einer WhatsApp (`CUSTOMER_COOLDOWN_MINUTES`) bekommt derselbe Anrufer deshalb keine
+zweite. Der Owner erfährt trotzdem von jedem Anruf, mit dem Zusatz «ruft erneut an»
+und der Referenz, die der Kunde schon kennt. Scheitert diese Meldung, wird sie
+wiederholt, denn sie ist die einzige Spur dieses Anrufs.
+
+Die Frist läuft ab der letzten Nachricht, nicht ab dem letzten Anruf. Kam die erste
+Nachricht nachweislich nicht an, gilt sie nicht.
+
 ### Fehlerbehandlung
 
 | Klasse | Beispiele | Recovery-Status | Antwort an Vapi |
@@ -362,7 +374,8 @@ call_recoveries
   partial_order (JSON), created_at, notified_at, call_ended_at,
   failure_code, attempts, next_attempt_at, locked_until,
   owner_alert ("due" | "sent" | "failed"),
-  delivery_status ("sent" | "delivered" | "read" | "failed"), delivery_updated_at
+  delivery_status ("sent" | "delivered" | "read" | "failed"), delivery_updated_at,
+  repeat_of (Referenz der Nachricht, die der Anrufer schon hatte)
 
 customer_replies
   message_id (PK), phone, recovery_id, text, media_count, received_at,
@@ -397,7 +410,6 @@ erreichter Kunde wird nicht wegen einer fehlgeschlagenen internen Notiz verworfe
 
 Bewusst ausgeklammert, die Ports bleiben offen:
 
-- Ruft jemand mehrmals kurz nacheinander an, bekommt er pro Anruf eine Nachricht
 - vollständige Vapi-Agent-Konfiguration
 - Order-Placement-Workflow
 - automatische Antwort an den Kunden, Bestellung aus der Antwort auslesen

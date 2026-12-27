@@ -19,6 +19,8 @@ import {
   ownerTemplate,
   ownerUndeliverableMessage,
   ownerUndeliverableTemplate,
+  type MessageTemplate,
+  type OwnerMessageContext,
 } from './messages.js';
 import {
   LEASE_MS,
@@ -115,6 +117,11 @@ export type RecoveryServiceDeps = {
   ownerPhone: string;
   /** IANA time zone used to render times for the owner. */
   timeZone: string;
+  /**
+   * A caller who was messaged less than this ago gets no second message.
+   * 0 turns the cooldown off.
+   */
+  customerCooldownMs: number;
   logger?: Logger;
 };
 
@@ -273,6 +280,11 @@ export class RecoveryService {
     const { recoveryId, callId, reason } = recovery;
     const customerContext = { reason, recoveryId };
 
+    // Checked here rather than on arrival, so it also covers several calls that
+    // piled up during an outage and are now sent one after the other.
+    const earlier = await this.findRecentMessage(customer);
+    if (earlier) return this.settleRepeatCall(recovery, customer, earlier.recoveryId);
+
     try {
       await this.deps.messaging.sendToCustomer({
         toPhone: customer.phone,
@@ -313,14 +325,7 @@ export class RecoveryService {
 
     // The customer message is the revenue-relevant one. A failing owner
     // notification is worth logging, never worth discarding a reached customer.
-    const ownerContext = {
-      phone: customer.phone,
-      name: customer.name,
-      reason,
-      recoveryId,
-      at: recovery.callEndedAt ?? recovery.createdAt,
-      timeZone: this.deps.timeZone,
-    };
+    const ownerContext = this.ownerContext(recovery, customer);
 
     let ownerNotified = true;
     try {
@@ -348,6 +353,51 @@ export class RecoveryService {
     });
 
     return { outcome: 'notified', recoveryId, reason, retriedPending, ownerNotified };
+  }
+
+  private async findRecentMessage(customer: Customer): Promise<CallRecovery | null> {
+    const { customerCooldownMs, now, persistence } = this.deps;
+    if (customerCooldownMs <= 0) return null;
+    return persistence.recoveries.findMessagedSince(customer.id, addMs(now(), -customerCooldownMs));
+  }
+
+  /**
+   * People who reach nobody redial. A second identical WhatsApp annoys them and
+   * costs the sender its quality rating, but the owner hears about every call:
+   * someone calling twice is the one to call back first.
+   */
+  private async settleRepeatCall(
+    recovery: CallRecovery,
+    customer: Customer,
+    repeatOf: string,
+  ): Promise<HandleResult> {
+    const { recoveryId, callId } = recovery;
+    await this.deps.persistence.recoveries.markRepeat(recoveryId, {
+      repeatOf,
+      lockedUntil: addMs(this.deps.now(), LEASE_MS),
+    });
+
+    const ownerNotified = await this.alertOwner({ ...recovery, repeatOf }, customer);
+    this.logger.info('repeat call, customer not messaged again', {
+      callId,
+      recoveryId,
+      repeatOf,
+      ownerNotified,
+    });
+    return { outcome: 'repeat_call', recoveryId, repeatOf, ownerNotified };
+  }
+
+  private ownerContext(recovery: CallRecovery, customer: Customer): OwnerMessageContext {
+    return {
+      phone: customer.phone,
+      name: customer.name,
+      reason: recovery.reason,
+      // The reference the customer has in front of them.
+      recoveryId: recovery.repeatOf ?? recovery.recoveryId,
+      isRepeat: recovery.repeatOf !== null,
+      at: recovery.callEndedAt ?? recovery.createdAt,
+      timeZone: this.deps.timeZone,
+    };
   }
 
   /**
@@ -387,31 +437,27 @@ export class RecoveryService {
   }
 
   /**
-   * Asks the owner to call back. Customer unreachable and owner uninformed is
-   * the one outcome this system exists to prevent, so a failed alert stays due
-   * and is retried — whatever the reason: expired credentials are "permanent"
+   * Tells the owner about a call the customer got no message for: either it was
+   * undeliverable, or they are calling again. An uninformed owner would mean a
+   * lost call, the one outcome this system exists to prevent, so a failed alert
+   * stays due and is retried — whatever the reason: expired credentials are "permanent"
    * for the provider, but fixed by the owner an hour later.
    */
   private async alertOwner(recovery: CallRecovery, customer: Customer): Promise<boolean> {
     const { recoveryId } = recovery;
-    const context = {
-      phone: customer.phone,
-      recoveryId,
-      code: recovery.failureCode ?? ('unknown' as const),
-    };
+    const content = this.alertContent(recovery, customer);
 
     try {
       await this.deps.messaging.sendToOwner({
         toPhone: this.deps.ownerPhone,
-        body: ownerUndeliverableMessage(context),
-        template: ownerUndeliverableTemplate(context),
+        ...content,
         recoveryId,
       });
     } catch (error) {
       const now = this.deps.now();
       const givingUp = isOlderThan(recovery.createdAt, now, MAX_OWNER_ALERT_AGE_MS);
 
-      this.logger.error('owner fallback notification failed', {
+      this.logger.error('owner alert failed', {
         callId: recovery.callId,
         recoveryId,
         givingUp,
@@ -429,6 +475,25 @@ export class RecoveryService {
 
     await this.deps.persistence.recoveries.recordOwnerAlert(recoveryId, { state: 'sent' });
     return true;
+  }
+
+  private alertContent(
+    recovery: CallRecovery,
+    customer: Customer,
+  ): { body: string; template: MessageTemplate } {
+    if (recovery.repeatOf !== null) {
+      const context = this.ownerContext(recovery, customer);
+      return { body: ownerMessage(context), template: ownerTemplate(context) };
+    }
+    const context = {
+      phone: customer.phone,
+      recoveryId: recovery.recoveryId,
+      code: recovery.failureCode ?? ('unknown' as const),
+    };
+    return {
+      body: ownerUndeliverableMessage(context),
+      template: ownerUndeliverableTemplate(context),
+    };
   }
 
   /**

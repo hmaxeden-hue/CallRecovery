@@ -62,13 +62,14 @@ describe.each<[string, () => Persistence]>([
       ...shared,
       generateRecoveryId: () => ids.shift() ?? 'R-ZZZZ',
       timeZone: 'Europe/Zurich',
+      customerCooldownMs: 60 * 60_000,
     });
     replies = new ReplyService(shared);
   });
 
   it('forwards the reply with the latest reference and marks it resumed', async () => {
     await call('call-1');
-    now = addMs(now, MINUTE);
+    now = addMs(now, 90 * MINUTE);
     await call('call-2');
     messaging.sent.length = 0;
 
@@ -84,6 +85,19 @@ describe.each<[string, () => Persistence]>([
     expect(persistence.listRecoveries().map((r) => r.status)).toEqual(['notified', 'resumed']);
     // The original wording survives, line breaks included.
     expect(persistence.listReplies()[0]?.text).toBe('2 Harassen Bier\n1 Kiste Mineral');
+  });
+
+  it('uses the reference the customer was sent, not that of a repeat call', async () => {
+    await call('call-1');
+    now = addMs(now, MINUTE);
+    await call('call-2');
+    expect(await reply()).toEqual({ outcome: 'forwarded', recoveryId: 'R-7F3K' });
+    expect(persistence.listRecoveries().map((r) => r.status)).toEqual(['resumed', 'notified']);
+
+    // Calling once more while already in conversation is still no new message.
+    messaging.sent.length = 0;
+    expect(await call('call-3')).toMatchObject({ outcome: 'repeat_call', repeatOf: 'R-7F3K' });
+    expect(messaging.customerMessages).toHaveLength(0);
   });
 
   it('forwards a repeated webhook only once', async () => {

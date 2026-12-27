@@ -75,6 +75,7 @@ export function createApp(config: AppConfig = loadConfigOrExit()): App {
     generateRecoveryId: createRecoveryIdFactory((maxExclusive) => randomInt(maxExclusive)),
     ownerPhone: config.ownerPhone,
     timeZone: config.timeZone,
+    customerCooldownMs: config.customerCooldownMinutes * 60_000,
     logger,
   });
 

@@ -98,6 +98,9 @@ CREATE TABLE customer_replies (
 
 CREATE INDEX idx_customer_replies_forward_state ON customer_replies(forward_state);
 `,
+  `
+ALTER TABLE call_recoveries ADD COLUMN repeat_of TEXT REFERENCES call_recoveries(recovery_id);
+`,
 ];
 
 function migrate(db: DatabaseHandle): void {
@@ -146,6 +149,7 @@ type RecoveryRow = {
   owner_alert: OwnerAlertState | null;
   delivery_status: DeliveryStatus | null;
   delivery_updated_at: string | null;
+  repeat_of: string | null;
 };
 
 type ReplyRow = {
@@ -198,6 +202,7 @@ function toRecovery(row: RecoveryRow): CallRecovery {
     ownerAlert: row.owner_alert,
     deliveryStatus: row.delivery_status,
     deliveryUpdatedAt: row.delivery_updated_at,
+    repeatOf: row.repeat_of,
   };
 }
 
@@ -283,9 +288,21 @@ export class SqlitePersistence implements PersistencePort {
       const row = this.db
         .prepare<[string], RecoveryRow>(
           `SELECT r.* FROM call_recoveries r JOIN customers c ON c.id = r.customer_id
-           WHERE c.phone = ? ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`,
+           WHERE c.phone = ? AND r.repeat_of IS NULL
+           ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`,
         )
         .get(phone);
+      return row ? toRecovery(row) : null;
+    },
+
+    findMessagedSince: async (customerId, since) => {
+      const row = this.db
+        .prepare<[string, string], RecoveryRow>(
+          `SELECT * FROM call_recoveries
+           WHERE customer_id = ? AND status IN ('notified', 'resumed') AND notified_at >= ?
+           ORDER BY notified_at DESC LIMIT 1`,
+        )
+        .get(customerId, since);
       return row ? toRecovery(row) : null;
     },
 
@@ -366,6 +383,18 @@ export class SqlitePersistence implements PersistencePort {
            WHERE recovery_id = ? AND status = 'pending'`,
         )
         .run(notifiedAt, recoveryId);
+    },
+
+    markRepeat: async (recoveryId, { repeatOf, lockedUntil }) => {
+      this.requireRecovery(recoveryId);
+      this.db
+        .prepare<[string, string, string]>(
+          `UPDATE call_recoveries
+           SET status = 'notified', repeat_of = ?, failure_code = NULL, owner_alert = 'due',
+               next_attempt_at = NULL, locked_until = ?
+           WHERE recovery_id = ?`,
+        )
+        .run(repeatOf, lockedUntil, recoveryId);
     },
 
     recordAttemptFailure: async (recoveryId, { failureCode, nextAttemptAt }) => {

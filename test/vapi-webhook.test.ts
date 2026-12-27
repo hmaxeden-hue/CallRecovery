@@ -29,6 +29,7 @@ const config: AppConfig = {
   databasePath: ':memory:',
   port: 3000,
   timeZone: 'Europe/Zurich',
+  customerCooldownMinutes: 60,
 };
 
 function body(overrides: Record<string, unknown> = {}) {
@@ -75,6 +76,7 @@ describe('POST /webhooks/vapi', () => {
       generateRecoveryId: () => ids.shift() ?? 'R-ZZZZ',
       ownerPhone: config.ownerPhone,
       timeZone: config.timeZone,
+      customerCooldownMs: 60 * 60_000,
     });
 
     http = new Hono().route(VAPI_WEBHOOK_PATH, createVapiWebhookRoute({ service, config }));

@@ -52,6 +52,8 @@ export type OwnerMessageContext = {
   name?: string | null;
   reason: RecoveryReason;
   recoveryId: string;
+  /** The caller was messaged moments ago and is calling again. */
+  isRepeat?: boolean;
   /** ISO timestamp of the call. */
   at: string;
   /** IANA time zone the owner reads times in, e.g. "Europe/Zurich". */
@@ -117,6 +119,11 @@ export function formatLocalTime(at: string, timeZone: string): string {
   }).format(date);
 }
 
+/** Reuses the approved owner template: only the value of "Grund" changes. */
+function ownerReason(ctx: OwnerMessageContext): string {
+  return ctx.isRepeat ? `${reasonLabel(ctx.reason)} (ruft erneut an)` : reasonLabel(ctx.reason);
+}
+
 function displayName(name: string | null | undefined): string {
   return name?.trim() ? name.trim() : 'unbekannt';
 }
@@ -155,7 +162,7 @@ export function ownerMessage(ctx: OwnerMessageContext): string {
     '⚠️ Mögliche verlorene Bestellung',
     `Nummer: ${ctx.phone}`,
     `Name: ${displayName(ctx.name)}`,
-    `Grund: ${reasonLabel(ctx.reason)}`,
+    `Grund: ${ownerReason(ctx)}`,
     `Referenz: ${ctx.recoveryId}`,
     `Zeit: ${formatLocalTime(ctx.at, ctx.timeZone)} Uhr`,
   ].join('\n');
@@ -168,7 +175,7 @@ export function ownerTemplate(ctx: OwnerMessageContext): MessageTemplate {
     variables: [
       ctx.phone,
       displayName(ctx.name),
-      reasonLabel(ctx.reason),
+      ownerReason(ctx),
       ctx.recoveryId,
       formatLocalTime(ctx.at, ctx.timeZone),
     ],

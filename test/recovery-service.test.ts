@@ -110,6 +110,7 @@ describe('RecoveryService.handle', () => {
       generateRecoveryId: () => ids.shift() ?? 'R-ZZZZ',
       ownerPhone: OWNER_PHONE,
       timeZone: TZ,
+      customerCooldownMs: 60 * 60_000,
       ...overrides,
     });
   }
@@ -216,7 +217,9 @@ describe('RecoveryService.handle', () => {
 
     it('treats a different callId from the same number as a new recovery', async () => {
       await service.handle(callEvent({ callId: 'call-1' }));
-      const second = await service.handle(callEvent({ callId: 'call-2' }));
+      const second = await buildService({ customerCooldownMs: 0 }).handle(
+        callEvent({ callId: 'call-2' }),
+      );
 
       expect(second).toMatchObject({ outcome: 'notified', recoveryId: 'R-9QB2' });
       expect(persistence.listRecoveries()).toHaveLength(2);

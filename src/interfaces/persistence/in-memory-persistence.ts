@@ -74,8 +74,22 @@ export class InMemoryPersistence implements PersistencePort {
     findLatestByPhone: async (phone) => {
       const customerId = this.customersByPhone.get(phone)?.id;
       const latest = [...this.recoveriesById.values()]
-        .filter((recovery) => recovery.customerId === customerId)
+        .filter((recovery) => recovery.customerId === customerId && recovery.repeatOf === null)
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .at(-1);
+      return latest ? { ...latest } : null;
+    },
+
+    findMessagedSince: async (customerId, since) => {
+      const latest = [...this.recoveriesById.values()]
+        .filter(
+          (recovery) =>
+            recovery.customerId === customerId &&
+            (recovery.status === 'notified' || recovery.status === 'resumed') &&
+            recovery.notifiedAt !== null &&
+            recovery.notifiedAt >= since,
+        )
+        .sort((a, b) => (a.notifiedAt ?? '').localeCompare(b.notifiedAt ?? ''))
         .at(-1);
       return latest ? { ...latest } : null;
     },
@@ -108,6 +122,7 @@ export class InMemoryPersistence implements PersistencePort {
         ownerAlert: null,
         deliveryStatus: null,
         deliveryUpdatedAt: null,
+        repeatOf: null,
       };
 
       this.recoveriesById.set(recovery.recoveryId, recovery);
@@ -143,6 +158,17 @@ export class InMemoryPersistence implements PersistencePort {
         failureCode: null,
         nextAttemptAt: null,
         lockedUntil: null,
+      });
+    },
+
+    markRepeat: async (recoveryId, { repeatOf, lockedUntil }) => {
+      this.update(recoveryId, {
+        status: 'notified',
+        repeatOf,
+        failureCode: null,
+        ownerAlert: 'due',
+        nextAttemptAt: null,
+        lockedUntil,
       });
     },
 

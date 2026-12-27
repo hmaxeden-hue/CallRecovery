@@ -61,7 +61,13 @@ export interface CustomerRepo {
 
 export interface CallRecoveryRepo {
   findByCallId(callId: string): Promise<CallRecovery | null>;
+  /** Skips repeat calls: the customer only knows the reference we sent them. */
   findLatestByPhone(phone: string): Promise<CallRecovery | null>;
+  /**
+   * The latest recovery whose message this customer got at or after `since`.
+   * One that turned out undeliverable does not count.
+   */
+  findMessagedSince(customerId: string, since: string): Promise<CallRecovery | null>;
   /** @throws {RecoveryIdConflictError} when recoveryId is taken. */
   create(input: CreateRecoveryInput): Promise<CreateRecoveryResult>;
   /**
@@ -78,6 +84,14 @@ export interface CallRecoveryRepo {
    * no longer pending: a failure report can overtake the send call itself.
    */
   markNotified(recoveryId: string, notifiedAt: string): Promise<void>;
+  /**
+   * Settles a pending recovery without messaging the customer and makes the
+   * owner alert due, in one step — it is the only trace the call leaves.
+   */
+  markRepeat(
+    recoveryId: string,
+    input: { repeatOf: string; lockedUntil: string },
+  ): Promise<void>;
   /** Temporary failure: stays pending, releases the lease. */
   recordAttemptFailure(
     recoveryId: string,
