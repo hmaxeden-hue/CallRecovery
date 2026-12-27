@@ -38,7 +38,10 @@ console.log(
 console.log(`${count((r) => r.deliveryStatus === 'read')}  davon gelesen`);
 console.log(`${count((r) => r.status === 'resumed')}  Kunde hat geantwortet`);
 console.log(`${count((r) => r.status === 'pending')}  Versand noch offen`);
-console.log(`${count((r) => r.status === 'closed')}  nicht zustellbar`);
+console.log(`${count((r) => r.failureCode === 'no_consent')}  keine Zustimmung, direkt an den Betrieb`);
+console.log(
+  `${count((r) => r.status === 'closed' && r.failureCode !== 'no_consent')}  aus anderem Grund nicht erreicht`,
+);
 
 // Undeliverable ones, plus repeat callers the owner has not been told about.
 const callBack = recoveries.filter(

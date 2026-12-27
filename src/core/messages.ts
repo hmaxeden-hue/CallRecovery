@@ -20,8 +20,7 @@
  * owner notification instead, where a wrong guess costs nothing).
  */
 
-import type { MessagingFailureCode } from '../interfaces/messaging/messaging-port.js';
-import type { RecoveryReason } from './types.js';
+import type { FailureCode, RecoveryReason } from './types.js';
 
 /** Domain-level identity of an approved WhatsApp template. */
 export type TemplateKey =
@@ -44,6 +43,11 @@ export const TEMPLATE_LANGUAGE = 'de';
 export type CustomerMessageContext = {
   reason: RecoveryReason;
   recoveryId: string;
+  /** WhatsApp shows only a number to people who have not saved the contact. */
+  businessName: string;
+  /** ISO timestamp of the call. */
+  at: string;
+  timeZone: string;
 };
 
 export type OwnerMessageContext = {
@@ -60,10 +64,9 @@ export type OwnerMessageContext = {
   timeZone: string;
 };
 
-export type UndeliverableMessageContext = {
-  phone: string;
-  recoveryId: string;
-  code: MessagingFailureCode;
+export type UndeliverableMessageContext = OwnerMessageContext & {
+  /** Why the customer got no WhatsApp. */
+  code: FailureCode;
 };
 
 export type ReplyMessageContext = {
@@ -72,6 +75,8 @@ export type ReplyMessageContext = {
   recoveryId: string | null;
   text: string;
   mediaCount: number;
+  /** The number is blocked from now on. */
+  optedOut?: boolean;
 };
 
 const REASON_LABELS: Record<RecoveryReason, string> = {
@@ -83,9 +88,12 @@ const REASON_LABELS: Record<RecoveryReason, string> = {
  * Short German labels for delivery failures. They are shown to the owner, so
  * they say what to do about it rather than quoting a provider error code.
  */
-const FAILURE_LABELS: Record<MessagingFailureCode, string> = {
+const FAILURE_LABELS: Record<FailureCode, string> = {
   invalid_number: 'Ungültige Rufnummer',
   not_on_whatsapp: 'Nummer nicht bei WhatsApp registriert',
+  recipient_opted_out: 'Kunde möchte keine WhatsApp (STOP)',
+  no_consent: 'Keine Zustimmung für WhatsApp',
+  country_not_allowed: 'Land nicht freigeschaltet',
   recipient_not_opted_in: 'Empfänger hat dem WhatsApp-Empfang nicht zugestimmt',
   template_rejected: 'Nachrichtenvorlage nicht freigegeben',
   authentication: 'Zugangsdaten abgelehnt',
@@ -99,7 +107,7 @@ export function reasonLabel(reason: RecoveryReason): string {
   return REASON_LABELS[reason];
 }
 
-export function failureLabel(code: MessagingFailureCode): string {
+export function failureLabel(code: FailureCode): string {
   return FAILURE_LABELS[code];
 }
 
@@ -130,28 +138,31 @@ function displayName(name: string | null | undefined): string {
 
 // ─── Customer ────────────────────────────────────────────────────────────────
 
+/**
+ * Deliberately no invitation to order: it says what happened and offers a call
+ * back. That keeps it a service message rather than advertising, both for
+ * WhatsApp's pricing category and for the law on unsolicited advertising.
+ */
 export function customerMessage(ctx: CustomerMessageContext): string {
-  switch (ctx.reason) {
-    case 'missed_call':
-      return (
-        'Guten Tag, wir haben Ihren Anruf leider verpasst. ' +
-        'Möchten Sie Ihre Bestellung schnell per WhatsApp aufgeben? ' +
-        'Antworten Sie einfach direkt hier – wir kümmern uns darum. ' +
-        `Ihre Referenz: ${ctx.recoveryId}. Vielen Dank!`
-      );
-    case 'incomplete_order':
-      return (
-        `Guten Tag, Ihre Bestellung mit der Referenz ${ctx.recoveryId} ist noch nicht ` +
-        'abgeschlossen. Antworten Sie hier, um sie fertigzustellen. Vielen Dank!'
-      );
-  }
+  const time = formatLocalTime(ctx.at, ctx.timeZone);
+  const event =
+    ctx.reason === 'missed_call'
+      ? `Ihr Anruf um ${time} Uhr wurde unterbrochen. Sollen wir Sie zurückrufen?`
+      : `Ihre Bestellung im Anruf um ${time} Uhr ist nicht vollständig bei uns angekommen. ` +
+        'Sollen wir Sie dazu zurückrufen?';
+
+  return (
+    `Guten Tag, hier ist ${ctx.businessName}. ${event} Antworten Sie mit JA. ` +
+    `Referenz: ${ctx.recoveryId}. ` +
+    'Mit STOP erhalten Sie keine Nachrichten mehr von uns.'
+  );
 }
 
 export function customerTemplate(ctx: CustomerMessageContext): MessageTemplate {
   return {
     key: ctx.reason === 'missed_call' ? 'customer_missed_call' : 'customer_incomplete_order',
     language: TEMPLATE_LANGUAGE,
-    variables: [ctx.recoveryId],
+    variables: [ctx.businessName, formatLocalTime(ctx.at, ctx.timeZone), ctx.recoveryId],
   };
 }
 
@@ -182,28 +193,31 @@ export function ownerTemplate(ctx: OwnerMessageContext): MessageTemplate {
   };
 }
 
-// ─── Owner: customer could not be reached at all ─────────────────────────────
+// ─── Owner: the customer got no message ──────────────────────────────────────
 
 /**
- * Sent when the customer message failed permanently. Without this the call
- * would disappear in silence — nobody messaged, nobody informed — which is the
- * exact failure this system exists to prevent.
+ * Sent when the customer could not or must not be messaged. Without it the call
+ * would disappear in silence. For callers who never agreed to WhatsApp this is
+ * the only message, so it carries everything needed to call back.
  */
 export function ownerUndeliverableMessage(ctx: UndeliverableMessageContext): string {
   return [
-    '⚠️ WhatsApp nicht zustellbar',
+    '⚠️ Rückruf nötig',
     `Nummer: ${ctx.phone}`,
+    `Name: ${displayName(ctx.name)}`,
+    `Grund: ${ownerReason(ctx)}`,
     `Referenz: ${ctx.recoveryId}`,
-    `Fehler: ${failureLabel(ctx.code)}`,
+    `Zeit: ${formatLocalTime(ctx.at, ctx.timeZone)} Uhr`,
+    `Keine WhatsApp an den Kunden: ${failureLabel(ctx.code)}`,
     'Bitte den Kunden manuell zurückrufen.',
   ].join('\n');
 }
 
 export function ownerUndeliverableTemplate(ctx: UndeliverableMessageContext): MessageTemplate {
   return {
+    ...ownerTemplate(ctx),
     key: 'owner_undeliverable',
-    language: TEMPLATE_LANGUAGE,
-    variables: [ctx.phone, ctx.recoveryId, failureLabel(ctx.code)],
+    variables: [...ownerTemplate(ctx).variables, failureLabel(ctx.code)],
   };
 }
 
@@ -231,13 +245,18 @@ export function replyExcerpt(text: string, mediaCount: number): string {
   return [shortened, media].filter((part) => part !== '').join(' ') || '(ohne Text)';
 }
 
+function replyText(ctx: ReplyMessageContext): string {
+  const excerpt = replyExcerpt(ctx.text, ctx.mediaCount);
+  return ctx.optedOut ? `${excerpt} (bekommt keine WhatsApp mehr)` : excerpt;
+}
+
 export function ownerReplyMessage(ctx: ReplyMessageContext): string {
   return [
     '💬 Kunde hat geantwortet',
     `Nummer: ${ctx.phone}`,
     `Name: ${displayName(ctx.name)}`,
     `Referenz: ${ctx.recoveryId ?? 'keine'}`,
-    `Nachricht: ${replyExcerpt(ctx.text, ctx.mediaCount)}`,
+    `Nachricht: ${replyText(ctx)}`,
     'Bitte beim Kunden melden.',
   ].join('\n');
 }
@@ -250,7 +269,7 @@ export function ownerReplyTemplate(ctx: ReplyMessageContext): MessageTemplate {
       ctx.phone,
       displayName(ctx.name),
       ctx.recoveryId ?? 'keine',
-      replyExcerpt(ctx.text, ctx.mediaCount),
+      replyText(ctx),
     ],
   };
 }

@@ -63,6 +63,8 @@ describe.each<[string, () => Persistence]>([
       generateRecoveryId: () => ids.shift() ?? 'R-ZZZZ',
       timeZone: 'Europe/Zurich',
       customerCooldownMs: 60 * 60_000,
+      businessName: 'Getränke Muster',
+      contactRules: { requireConsent: false, allowedPhonePrefixes: ['+41'] },
     });
     replies = new ReplyService(shared);
   });

@@ -8,11 +8,14 @@
  *   npm run send-test -- --to +41791234567 --template customer_incomplete_order
  *   npm run send-test -- --to +41791234567 --owner
  *
+ * It bypasses the consent check, so use it for your own number only.
+ *
  * With WHATSAPP_PROVIDER=stub nothing leaves the machine; the message is only
  * printed, which makes this safe to run before credentials exist.
  */
 
 import { createApp } from '../src/app.js';
+import type { AppConfig } from '../src/config.js';
 import {
   customerMessage,
   customerTemplate,
@@ -39,31 +42,34 @@ function flag(name: string): boolean {
 
 type Variant = { body: string; template: MessageTemplate };
 
-function buildVariant(key: string, phone: string, timeZone: string): Variant {
+function buildVariant(key: string, phone: string, config: AppConfig): Variant {
+  const { timeZone, businessName } = config;
+  const at = new Date().toISOString();
+  const customer = { recoveryId: TEST_RECOVERY_ID, businessName, at, timeZone };
+  const owner = {
+    phone,
+    name: 'Testkunde',
+    reason: 'missed_call' as const,
+    recoveryId: TEST_RECOVERY_ID,
+    at,
+    timeZone,
+  };
+
   switch (key) {
     case 'customer_missed_call':
       return {
-        body: customerMessage({ reason: 'missed_call', recoveryId: TEST_RECOVERY_ID }),
-        template: customerTemplate({ reason: 'missed_call', recoveryId: TEST_RECOVERY_ID }),
+        body: customerMessage({ reason: 'missed_call', ...customer }),
+        template: customerTemplate({ reason: 'missed_call', ...customer }),
       };
     case 'customer_incomplete_order':
       return {
-        body: customerMessage({ reason: 'incomplete_order', recoveryId: TEST_RECOVERY_ID }),
-        template: customerTemplate({ reason: 'incomplete_order', recoveryId: TEST_RECOVERY_ID }),
+        body: customerMessage({ reason: 'incomplete_order', ...customer }),
+        template: customerTemplate({ reason: 'incomplete_order', ...customer }),
       };
-    case 'owner_lost_order': {
-      const context = {
-        phone,
-        name: 'Testkunde',
-        reason: 'missed_call' as const,
-        recoveryId: TEST_RECOVERY_ID,
-        at: new Date().toISOString(),
-        timeZone,
-      };
-      return { body: ownerMessage(context), template: ownerTemplate(context) };
-    }
+    case 'owner_lost_order':
+      return { body: ownerMessage(owner), template: ownerTemplate(owner) };
     case 'owner_undeliverable': {
-      const context = { phone, recoveryId: TEST_RECOVERY_ID, code: 'not_on_whatsapp' as const };
+      const context = { ...owner, code: 'no_consent' as const };
       return {
         body: ownerUndeliverableMessage(context),
         template: ownerUndeliverableTemplate(context),
@@ -98,7 +104,7 @@ async function main(): Promise<void> {
   }
 
   const templateKey = option('template') ?? (toOwner ? 'owner_lost_order' : 'customer_missed_call');
-  const variant = buildVariant(templateKey, to, app.config.timeZone);
+  const variant = buildVariant(templateKey, to, app.config);
 
   console.log(`Provider: ${app.config.whatsappProvider}`);
   console.log(`An:       ${to}`);

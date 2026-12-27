@@ -5,12 +5,14 @@
  *
  *   npm run simulate
  *   npm run simulate -- --phone +41791111111 --name Meier --partial
+ *   npm run simulate -- --no-consent         # only the owner is told
  *   npm run simulate -- --completed          # nothing should happen
  */
 
 import { randomUUID } from 'node:crypto';
 
 import { createApp } from '../src/app.js';
+import { failureLabel } from '../src/core/messages.js';
 import type { IncomingCallEvent, HandleResult } from '../src/core/types.js';
 
 function flag(name: string): boolean {
@@ -29,6 +31,11 @@ function describe(result: HandleResult): string {
       return `übersprungen (${result.decision.action === 'skip' ? result.decision.skipReason : '-'})`;
     case 'duplicate':
       return `Duplikat — ${result.recoveryId} steht bereits auf "${result.status}", kein erneuter Versand`;
+    case 'owner_only':
+      return (
+        `${result.recoveryId}: keine WhatsApp an den Kunden (${failureLabel(result.block)}), ` +
+        (result.ownerNotified ? 'Owner wurde um Rückruf gebeten' : 'Owner-Meldung wird wiederholt')
+      );
     case 'repeat_call':
       return (
         `${result.recoveryId}: ruft erneut an, Kunde hat die Nachricht zu ${result.repeatOf} schon, ` +
@@ -69,6 +76,7 @@ async function main(): Promise<void> {
     endedAt: endedAt.toISOString(),
     endedReason: option('ended-reason', 'customer-hung-up'),
     orderCompleted: flag('completed'),
+    ...(flag('no-consent') ? {} : { whatsappConsent: 'yes' as const }),
     ...(name ? { callerName: name } : {}),
     ...(flag('partial') ? { partialOrder: { items: [{ sku: 'BIER-50', qty: 2 }] } } : {}),
   };

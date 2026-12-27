@@ -75,6 +75,7 @@ const TWILIO_ERROR_CODES: Record<number, { code: MessagingFailureCode; retryable
   20003: { code: 'authentication', retryable: false }, // permission denied / bad credentials
   20429: { code: 'rate_limited', retryable: true }, // too many requests — safe to retry
   21211: { code: 'invalid_number', retryable: false }, // invalid 'To' number
+  21610: { code: 'recipient_opted_out', retryable: false }, // recipient sent STOP
   21614: { code: 'invalid_number', retryable: false }, // 'To' is not a valid mobile number
   21654: { code: 'template_rejected', retryable: false }, // ContentSid required
   63003: { code: 'not_on_whatsapp', retryable: false }, // channel could not find 'To' address
@@ -83,6 +84,7 @@ const TWILIO_ERROR_CODES: Record<number, { code: MessagingFailureCode; retryable
   63018: { code: 'rate_limited', retryable: true }, // channel rate limit
   63024: { code: 'not_on_whatsapp', retryable: false }, // invalid message recipient
   63027: { code: 'template_rejected', retryable: false }, // template missing in this language
+  63050: { code: 'recipient_opted_out', retryable: false }, // recipient opted out on WhatsApp
   63049: { code: 'recipient_not_opted_in', retryable: false }, // Meta withheld a marketing template
 };
 

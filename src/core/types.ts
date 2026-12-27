@@ -5,7 +5,11 @@
  * It must stay free of any transport, storage or vendor concern.
  */
 
+import type { ContactBlock } from './consent.js';
 import type { MessagingFailureCode } from '../interfaces/messaging/messaging-port.js';
+
+/** Why a customer got no message: it failed, or it was never allowed. */
+export type FailureCode = MessagingFailureCode | ContactBlock;
 
 /**
  * Normalized end-of-call event. Every intake adapter (Vapi webhook today,
@@ -28,6 +32,11 @@ export type IncomingCallEvent = {
   orderCompleted: boolean;
   /** Caller name, if the agent captured one. */
   callerName?: string;
+  /**
+   * The caller's answer when the agent asked whether we may write to them.
+   * Absent when they were not asked or did not answer.
+   */
+  whatsappConsent?: 'yes' | 'no';
   /** Partially captured order data. Stored raw, never interpreted in phase 1. */
   partialOrder?: unknown;
 };
@@ -77,7 +86,7 @@ export type CallRecovery = {
   /** ISO timestamp of the call. Null for rows from before this was stored. */
   callEndedAt: string | null;
   /** Why the most recent customer message failed, or null. */
-  failureCode: MessagingFailureCode | null;
+  failureCode: FailureCode | null;
   /** Customer send attempts so far. */
   attempts: number;
   /** Earliest time the background retry may pick this up. Null means now. */
@@ -119,6 +128,8 @@ export type HandleResult =
       /** False when the customer was reached but the owner notification failed. */
       ownerNotified: boolean;
     }
+  /** We may not message this customer; the owner was asked to call back. */
+  | { outcome: 'owner_only'; recoveryId: string; block: ContactBlock; ownerNotified: boolean }
   /** Called again shortly after our message; only the owner was told. */
   | { outcome: 'repeat_call'; recoveryId: string; repeatOf: string; ownerNotified: boolean }
   /** Temporary failure: the recovery stays `pending` and `retryDue()` finishes it. */
@@ -159,7 +170,7 @@ export type CustomerReply = {
 export type DeliveryReportResult =
   | { outcome: 'recorded'; status: DeliveryStatus }
   /** The message failed after the provider had accepted it. */
-  | { outcome: 'undeliverable'; code: MessagingFailureCode; ownerNotified: boolean }
+  | { outcome: 'undeliverable'; code: FailureCode; ownerNotified: boolean }
   /** A repeat, or older than what we already know. */
   | { outcome: 'stale' }
   | { outcome: 'unknown_recovery' };

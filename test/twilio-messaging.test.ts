@@ -27,10 +27,17 @@ const config: TwilioConfig = {
   },
 };
 
+const customer = {
+  recoveryId: 'R-7F3K',
+  businessName: 'Getränke Muster',
+  at: '2026-08-09T12:32:00.000Z',
+  timeZone: 'Europe/Zurich',
+};
+
 const message = {
   toPhone: '+41791234567',
-  body: 'Guten Tag, wir haben Ihren Anruf leider verpasst. Ihre Referenz: R-7F3K. Vielen Dank!',
-  template: customerTemplate({ reason: 'missed_call' as const, recoveryId: 'R-7F3K' }),
+  body: 'Guten Tag, hier ist Getränke Muster. Ihr Anruf wurde unterbrochen. Referenz: R-7F3K.',
+  template: customerTemplate({ reason: 'missed_call' as const, ...customer }),
   recoveryId: 'R-7F3K',
 };
 
@@ -71,7 +78,7 @@ describe('request shape', () => {
     expect(form.get('To')).toBe('whatsapp:+41791234567');
     expect(form.get('From')).toBe('whatsapp:+41445556677');
     expect(form.get('ContentSid')).toBe('HXmissed');
-    expect(form.get('ContentVariables')).toBe('{"1":"R-7F3K"}');
+    expect(form.get('ContentVariables')).toBe('{"1":"Getränke Muster","2":"14:32","3":"R-7F3K"}');
     // Business-initiated messages must be templates — never free-form Body.
     expect(form.get('Body')).toBeNull();
   });
@@ -82,7 +89,7 @@ describe('request shape', () => {
 
     await twilio.sendToCustomer({
       ...message,
-      template: customerTemplate({ reason: 'incomplete_order', recoveryId: 'R-7F3K' }),
+      template: customerTemplate({ reason: 'incomplete_order', ...customer }),
     });
 
     expect(new URLSearchParams(fetch.mock.calls[0]![1].body as string).get('ContentSid')).toBe(

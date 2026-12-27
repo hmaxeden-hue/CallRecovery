@@ -86,6 +86,8 @@ describe('POST /webhooks/twilio/status', () => {
       ownerPhone: '+41790000000',
       timeZone: 'Europe/Zurich',
       customerCooldownMs: 60 * 60_000,
+      businessName: 'Getränke Muster',
+      contactRules: { requireConsent: false, allowedPhonePrefixes: ['+41'] },
     });
     await service.handle({
       callId: 'call-1',

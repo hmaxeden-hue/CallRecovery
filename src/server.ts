@@ -16,6 +16,7 @@ import { TWILIO_REPLY_PATH, TWILIO_STATUS_PATH } from './interfaces/messaging/tw
 import { startRetryLoop } from './retry-loop.js';
 
 const RETRY_INTERVAL_MS = 30_000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function createHttpApp(app: App): Hono {
   const http = new Hono();
@@ -63,11 +64,30 @@ function main(): void {
       }),
   });
 
+  const { dataRetentionDays } = app.config;
+  const purgeLoop =
+    dataRetentionDays === undefined
+      ? undefined
+      : startRetryLoop(
+          async () => {
+            const cutoff = new Date(Date.now() - dataRetentionDays * DAY_MS).toISOString();
+            const deleted = await app.persistence.purge(cutoff);
+            app.logger.info('expired customer data deleted', { dataRetentionDays, ...deleted });
+          },
+          {
+            intervalMs: DAY_MS,
+            onError: (error) =>
+              app.logger.error('deleting expired customer data failed', {
+                error: error instanceof Error ? error.message : String(error),
+              }),
+          },
+        );
+
   // Close the database explicitly so WAL files are checkpointed on shutdown.
   const shutdown = (signal: string) => {
     app.logger.info('shutting down', { signal });
     server.close(async () => {
-      await retryLoop.stop();
+      await Promise.all([retryLoop.stop(), purgeLoop?.stop()]);
       app.close();
       process.exit(0);
     });

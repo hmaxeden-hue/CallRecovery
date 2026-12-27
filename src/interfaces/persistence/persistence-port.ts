@@ -7,9 +7,9 @@
  * rule forbids. The cost today is a handful of awaits.
  */
 
+import type { ConsentChange, ContactConsent } from '../../core/consent.js';
 import type { DeliveryReport, DeliveryTransition } from '../../core/delivery.js';
-import type { CallRecovery, Customer, CustomerReply, RecoveryReason } from '../../core/types.js';
-import type { MessagingFailureCode } from '../messaging/messaging-port.js';
+import type { CallRecovery, Customer, CustomerReply, FailureCode, RecoveryReason } from '../../core/types.js';
 
 export type UpsertCustomerInput = {
   /** E.164, already normalized by the core. */
@@ -95,7 +95,7 @@ export interface CallRecoveryRepo {
   /** Temporary failure: stays pending, releases the lease. */
   recordAttemptFailure(
     recoveryId: string,
-    input: { failureCode: MessagingFailureCode; nextAttemptAt: string },
+    input: { failureCode: FailureCode; nextAttemptAt: string },
   ): Promise<void>;
   /**
    * Ends a recovery without having reached the customer and makes the owner
@@ -105,7 +105,7 @@ export interface CallRecoveryRepo {
    */
   markUndeliverable(
     recoveryId: string,
-    input: { failureCode: MessagingFailureCode; lockedUntil: string },
+    input: { failureCode: FailureCode; lockedUntil: string },
   ): Promise<void>;
   /** Releases the lease. `nextAttemptAt` set means the alert stays due. */
   recordOwnerAlert(
@@ -137,8 +137,28 @@ export interface ReplyRepo {
   ): Promise<void>;
 }
 
+export interface ConsentRepo {
+  find(phone: string): Promise<ContactConsent | null>;
+  /** Applies `applyConsentChange` atomically. False when it had no effect. */
+  apply(change: ConsentChange): Promise<boolean>;
+}
+
 export interface PersistencePort {
   customers: CustomerRepo;
   recoveries: CallRecoveryRepo;
   replies: ReplyRepo;
+  consents: ConsentRepo;
+  /**
+   * Deletes calls, replies, customers and spoken consents from before `cutoff`.
+   * Keeps what is still being worked on, every STOP, and consents the owner
+   * entered by hand, because those are the only proof of a signed form.
+   */
+  purge(cutoff: string): Promise<PurgeResult>;
 }
+
+export type PurgeResult = {
+  recoveries: number;
+  replies: number;
+  customers: number;
+  consents: number;
+};

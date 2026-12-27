@@ -52,6 +52,8 @@ const publicBaseUrlSchema = z.preprocess(
     .optional(),
 );
 
+const TEST_BUSINESS_NAME = 'Testbetrieb';
+
 const envSchema = z.object({
   VAPI_WEBHOOK_SECRET: z.string().min(1, 'darf nicht leer sein'),
   VAPI_SIGNATURE_MODE: z.enum(['shared_secret', 'hmac_sha256']).default('shared_secret'),
@@ -61,6 +63,22 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   TIMEZONE: timeZoneSchema.default('Europe/Zurich'),
   PUBLIC_BASE_URL: publicBaseUrlSchema,
+  BUSINESS_NAME: z.preprocess(emptyAsUnset, z.string().trim().max(60).default(TEST_BUSINESS_NAME)),
+  ALLOWED_PHONE_PREFIXES: z.preprocess(
+    emptyAsUnset,
+    z
+      .string()
+      .default('+41')
+      .transform((value) => value.split(',').map((prefix) => prefix.trim()))
+      .refine(
+        (prefixes) => prefixes.every((prefix) => /^\+[1-9]\d{0,3}$/.test(prefix)),
+        'muss eine Liste von Landesvorwahlen sein (z. B. +41 oder +41,+423)',
+      ),
+  ),
+  DATA_RETENTION_DAYS: z.preprocess(
+    emptyAsUnset,
+    z.coerce.number().int().min(7).max(3650).optional(),
+  ),
   CUSTOMER_COOLDOWN_MINUTES: z.preprocess(
     emptyAsUnset,
     z.coerce.number().int().min(0).max(1440).default(60),
@@ -108,6 +126,11 @@ export type AppConfig = {
   timeZone: string;
   /** No second WhatsApp to the same caller within this time. 0 = off. */
   customerCooldownMinutes: number;
+  businessName: string;
+  /** Customers outside these country codes are left to the owner. */
+  allowedPhonePrefixes: string[];
+  /** Customer data is deleted after this many days. Unset: never. */
+  dataRetentionDays?: number;
   /** Public https origin, no trailing slash. Needed for delivery reports. */
   publicBaseUrl?: string;
   /** Present exactly when whatsappProvider is "twilio". */
@@ -155,6 +178,14 @@ function loadTwilioConfig(env: NodeJS.ProcessEnv, problems: string[]): TwilioCon
     return { ...toAccount(account.data), contentSids: {}, sandboxFreeform: true };
   }
 
+  // Real customers from here on: nothing that concerns them may be left open.
+  if (!env['BUSINESS_NAME']?.trim()) {
+    problems.push('BUSINESS_NAME: fehlt (steht in jeder Nachricht an Kunden)');
+  }
+  if (!env['DATA_RETENTION_DAYS']) {
+    problems.push('DATA_RETENTION_DAYS: fehlt (Löschfrist für Kundendaten in Tagen, z. B. 90)');
+  }
+
   const templates = twilioTemplateSchema.safeParse(env);
   if (!templates.success) problems.push(...describeIssues(templates.error));
   if (!account.success || !templates.success) return undefined;
@@ -200,6 +231,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     port: parsed.PORT,
     timeZone: parsed.TIMEZONE,
     customerCooldownMinutes: parsed.CUSTOMER_COOLDOWN_MINUTES,
+    businessName: parsed.BUSINESS_NAME,
+    allowedPhonePrefixes: parsed.ALLOWED_PHONE_PREFIXES,
+    ...(parsed.DATA_RETENTION_DAYS ? { dataRetentionDays: parsed.DATA_RETENTION_DAYS } : {}),
     ...(parsed.PUBLIC_BASE_URL ? { publicBaseUrl: parsed.PUBLIC_BASE_URL } : {}),
     ...(twilio ? { twilio } : {}),
   };

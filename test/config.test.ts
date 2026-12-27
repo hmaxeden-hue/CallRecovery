@@ -18,6 +18,8 @@ describe('loadConfig', () => {
       port: 3000,
       timeZone: 'Europe/Zurich',
       customerCooldownMinutes: 60,
+      businessName: 'Testbetrieb',
+      allowedPhonePrefixes: ['+41'],
     });
   });
 
@@ -52,6 +54,8 @@ describe('loadConfig', () => {
     const twilioEnv = {
       ...validEnv,
       WHATSAPP_PROVIDER: 'twilio',
+      BUSINESS_NAME: 'Getränke Muster',
+      DATA_RETENTION_DAYS: '90',
       TWILIO_ACCOUNT_SID: 'ACxxx',
       TWILIO_AUTH_TOKEN: 'token',
       TWILIO_WHATSAPP_FROM: '+41445556677',
@@ -93,6 +97,17 @@ describe('loadConfig', () => {
       }
     });
 
+    it('insists on a business name and a deletion period before writing to real customers', () => {
+      expect(() => loadConfig({ ...twilioEnv, BUSINESS_NAME: ' ' })).toThrow(/BUSINESS_NAME/);
+      expect(() => loadConfig({ ...twilioEnv, DATA_RETENTION_DAYS: '' })).toThrow(
+        /DATA_RETENTION_DAYS/,
+      );
+      expect(loadConfig(twilioEnv)).toMatchObject({
+        businessName: 'Getränke Muster',
+        dataRetentionDays: 90,
+      });
+    });
+
     it('catches pasted ids of the wrong kind', () => {
       expect(() => loadConfig({ ...twilioEnv, TWILIO_ACCOUNT_SID: 'SKxxx' })).toThrow(/AC/);
       expect(() =>
@@ -109,6 +124,22 @@ describe('loadConfig', () => {
     expect(minutes('15')).toBe(15);
     expect(() => minutes('-5')).toThrow(/CUSTOMER_COOLDOWN_MINUTES/);
     expect(() => minutes('bald')).toThrow(/CUSTOMER_COOLDOWN_MINUTES/);
+  });
+
+  it('takes country codes as a list and rejects anything else', () => {
+    const prefixes = (value: string) =>
+      loadConfig({ ...validEnv, ALLOWED_PHONE_PREFIXES: value }).allowedPhonePrefixes;
+    expect(prefixes('')).toEqual(['+41']);
+    expect(prefixes('+41, +423')).toEqual(['+41', '+423']);
+    expect(() => prefixes('41')).toThrow(/ALLOWED_PHONE_PREFIXES/);
+    expect(() => prefixes('+41,')).toThrow(/ALLOWED_PHONE_PREFIXES/);
+  });
+
+  it('never deletes anything unless a period is set, and refuses a dangerously short one', () => {
+    expect(loadConfig(validEnv).dataRetentionDays).toBeUndefined();
+    expect(() => loadConfig({ ...validEnv, DATA_RETENTION_DAYS: '1' })).toThrow(
+      /DATA_RETENTION_DAYS/,
+    );
   });
 
   describe('PUBLIC_BASE_URL', () => {

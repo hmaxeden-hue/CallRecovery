@@ -4,8 +4,7 @@
  * report changes a recovery.
  */
 
-import type { MessagingFailureCode } from '../interfaces/messaging/messaging-port.js';
-import type { CallRecovery, DeliveryStatus } from './types.js';
+import type { CallRecovery, DeliveryStatus, FailureCode } from './types.js';
 
 const MINUTE_MS = 60_000;
 
@@ -57,7 +56,7 @@ const DELIVERY_RANK: Record<DeliveryStatus, number> = {
 export type DeliveryReport = {
   status: DeliveryStatus;
   /** Set when status is "failed". */
-  failureCode: MessagingFailureCode | null;
+  failureCode: FailureCode | null;
   at: string;
 };
 

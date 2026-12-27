@@ -111,6 +111,8 @@ describe('RecoveryService.handle', () => {
       ownerPhone: OWNER_PHONE,
       timeZone: TZ,
       customerCooldownMs: 60 * 60_000,
+      businessName: 'Getränke Muster',
+      contactRules: { requireConsent: false, allowedPhonePrefixes: ['+41'] },
       ...overrides,
     });
   }
@@ -150,7 +152,7 @@ describe('RecoveryService.handle', () => {
     expect(messaging.customerMessages).toHaveLength(1);
     expect(messaging.customerMessages[0]?.toPhone).toBe('+41791234567');
     expect(messaging.customerMessages[0]?.body).toContain('R-7F3K');
-    expect(messaging.customerMessages[0]?.body).toContain('Anruf leider verpasst');
+    expect(messaging.customerMessages[0]?.body).toContain('Ihr Anruf um 14:32 Uhr wurde unterbrochen');
 
     expect(messaging.ownerMessages).toHaveLength(1);
     expect(messaging.ownerMessages[0]?.toPhone).toBe(OWNER_PHONE);
@@ -169,7 +171,7 @@ describe('RecoveryService.handle', () => {
 
     expect(result).toMatchObject({ outcome: 'notified', reason: 'incomplete_order' });
     expect(persistence.listRecoveries()[0]?.partialOrder).toBe(JSON.stringify(partialOrder));
-    expect(messaging.customerMessages[0]?.body).toContain('noch nicht abgeschlossen');
+    expect(messaging.customerMessages[0]?.body).toContain('nicht vollständig bei uns angekommen');
   });
 
   it('persists nothing and sends nothing for a completed order', async () => {
@@ -286,7 +288,7 @@ describe('RecoveryService.handle', () => {
       expect(messaging.customerMessages).toHaveLength(0);
       expect(messaging.ownerMessages).toHaveLength(1);
       expect(messaging.ownerMessages[0]?.template.key).toBe('owner_undeliverable');
-      expect(messaging.ownerMessages[0]?.body).toContain('WhatsApp nicht zustellbar');
+      expect(messaging.ownerMessages[0]?.body).toContain('Rückruf nötig');
       expect(messaging.ownerMessages[0]?.body).toContain('Nummer nicht bei WhatsApp registriert');
       expect(messaging.ownerMessages[0]?.body).toContain('manuell zurückrufen');
     });
@@ -346,7 +348,7 @@ describe('RecoveryService.handle', () => {
     expect(messaging.customerMessages[0]?.template).toEqual({
       key: 'customer_incomplete_order',
       language: 'de',
-      variables: ['R-7F3K'],
+      variables: ['Getränke Muster', '14:32', 'R-7F3K'],
     });
     expect(messaging.ownerMessages[0]?.template).toMatchObject({
       key: 'owner_lost_order',

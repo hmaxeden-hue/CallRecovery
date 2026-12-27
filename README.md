@@ -3,10 +3,11 @@
 Kein verpasster Anruf soll mehr zu einer verlorenen Bestellung führen.
 
 Ein Vapi-Voice-Agent nimmt Anrufe entgegen. Endet ein Anruf ohne abgeschlossene
-Bestellung, schickt dieser Dienst dem Anrufer automatisch eine WhatsApp-Nachricht
-mit einer kurzen Referenz (`R-7F3K`) und benachrichtigt den Betreiber. Kommt die
-Nachricht nicht an, bittet er den Betreiber um einen Rückruf. Antwortet der Kunde,
-leitet er die Antwort weiter. Alles
+Bestellung, schickt dieser Dienst dem Anrufer eine WhatsApp-Nachricht mit einer
+kurzen Referenz (`R-7F3K`) und benachrichtigt den Betreiber. Das geschieht nur, wenn
+der Anrufer zugestimmt hat. Sonst, und wenn die Nachricht nicht ankommt, bittet der
+Dienst den Betreiber um einen Rückruf. Antwortet der Kunde, leitet er die Antwort
+weiter. Alles
 lokal-first: SQLite-Datei, keine Cloud-Abhängigkeit, kein Framework-Ballast.
 
 Bewusst schmal gehalten: nur der Teil mit dem messbaren ROI, dafür produktiv
@@ -40,11 +41,15 @@ einmal — nicht eines pro Neustart.
 | `PORT` | nein | `3000` | HTTP-Port |
 | `TIMEZONE` | nein | `Europe/Zurich` | Zeitzone für Uhrzeiten in der Owner-Meldung |
 | `CUSTOMER_COOLDOWN_MINUTES` | nein | `60` | Sperrfrist: so lange nach einer WhatsApp bekommt derselbe Anrufer keine zweite; `0` schaltet sie aus |
+| `BUSINESS_NAME` | mit `twilio` | `Testbetrieb` | Name des Betriebs, steht in jeder Kundennachricht |
+| `ALLOWED_PHONE_PREFIXES` | nein | `+41` | Landesvorwahlen, die eine WhatsApp bekommen dürfen, z. B. `+41,+423`; alle anderen Anrufer gehen an den Betreiber |
+| `DATA_RETENTION_DAYS` | mit `twilio` | — | Löschfrist für Kundendaten in Tagen, empfohlen `90`, mindestens `7`; ohne Wert wird nie gelöscht |
 | `PUBLIC_BASE_URL` | nein, für echten Betrieb nötig | — | öffentliche https-Adresse ohne Pfad; ohne sie bleiben fehlgeschlagene Zustellungen und Kundenantworten unbemerkt |
 
-Mit `WHATSAPP_PROVIDER=twilio` kommen acht weitere Pflichtvariablen dazu
-(`TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM` und fünf
-`TWILIO_CONTENT_SID_*`). Sie werden im selben Durchgang geprüft — ein frisches
+Mit `WHATSAPP_PROVIDER=twilio` kommen zehn weitere Pflichtvariablen dazu
+(`BUSINESS_NAME`, `DATA_RETENTION_DAYS`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`,
+`TWILIO_WHATSAPP_FROM` und fünf `TWILIO_CONTENT_SID_*`). In der Sandbox braucht es nur
+die drei `TWILIO_…` ohne Content SIDs. Sie werden im selben Durchgang geprüft — ein frisches
 Setup sieht alle fehlenden Werte auf einmal, nicht einen pro Neustart.
 
 `OWNER_PHONE` wird normalisiert: `0041 79 000 00 00` wird zu `+41790000000`.
@@ -60,6 +65,7 @@ Setup sieht alle fehlenden Werte auf einmal, nicht einen pro Neustart.
 | `npm run build` / `npm start` | Kompilieren und kompiliert starten |
 | `npm run simulate` | End-to-End ohne HTTP (siehe unten) |
 | `npm run report` | Übersicht der letzten 30 Tage, Rückrufliste und Antworten (`-- --days 7`) |
+| `npm run consent` | Zustimmung einer Nummer ansehen, eintragen oder sperren |
 | `npm run send-test` | Eine echte Nachricht über den konfigurierten Provider |
 
 ## Ausprobieren
@@ -69,6 +75,7 @@ Setup sieht alle fehlenden Werte auf einmal, nicht einen pro Neustart.
 ```bash
 npm run simulate                                        # Anruf + identischer Retry
 npm run simulate -- --partial --name Meier --once       # unvollständige Bestellung
+npm run simulate -- --no-consent --once                 # nur der Betreiber erfährt davon
 npm run simulate -- --completed --once                  # wird übersprungen
 npm run simulate -- --phone "0041 79 111 22 33" --once  # Normalisierung
 ```
@@ -95,6 +102,7 @@ curl -i -X POST http://localhost:3000/webhooks/vapi \
         "structuredData": {
           "callerName": "Meier",
           "orderCompleted": false,
+          "whatsappConsent": "yes",
           "items": [{ "sku": "BIER-50", "qty": 2 }]
         }
       }
@@ -112,8 +120,8 @@ Im Server-Log stehen beide Nachrichten im Klartext:
 
 ```
 [whatsapp:stub] channel=customer to=+41791234567 ref=R-MPP4
-  template=customer_incomplete_order lang=de {{1}}=R-MPP4
-  Guten Tag, Ihre Bestellung mit der Referenz R-MPP4 ist noch nicht abgeschlossen. Antworten Sie hier, um sie fertigzustellen. Vielen Dank!
+  template=customer_incomplete_order lang=de {{1}}=Testbetrieb {{2}}=14:32 {{3}}=R-MPP4
+  Guten Tag, hier ist Testbetrieb. Ihre Bestellung im Anruf um 14:32 Uhr ist nicht vollständig bei uns angekommen. Sollen wir Sie dazu zurückrufen? Antworten Sie mit JA. Referenz: R-MPP4. Mit STOP erhalten Sie keine Nachrichten mehr von uns.
 [whatsapp:stub] channel=owner to=+41790000000 ref=R-MPP4
   template=owner_lost_order lang=de {{1}}=+41791234567 {{2}}=Meier {{3}}=Unvollständige Bestellung {{4}}=R-MPP4 {{5}}=14:32
   ⚠️ Mögliche verlorene Bestellung
@@ -145,6 +153,7 @@ Bewusst danach gewählt, wie Vapi darauf reagiert:
 | `401` | Secret fehlt oder falsch | kein Retry |
 | `400` | kaputtes JSON oder nicht mappbares Payload | Retry hilft nicht |
 | `503` | Kunde vorübergehend nicht erreichbar | Retry schadet nicht, wir wiederholen auch selbst |
+| `200` | keine Zustimmung, STOP oder fremdes Land (`owner_only`) | kein Retry, Owner wurde informiert |
 | `200` | derselbe Anruf wird gerade verarbeitet (`in_progress`) | kein Retry |
 | `200` | Kunde dauerhaft nicht erreichbar (`send_rejected`) | Retry zwecklos, Owner wurde informiert |
 
@@ -156,7 +165,8 @@ Bewusst danach gewählt, wie Vapi darauf reagiert:
   Bearer Prefix» aus, als Token der Wert von `VAPI_WEBHOOK_SECRET`. Das ältere
   Inline-Feld «Server URL Secret» schickt denselben Header.
 - **Bestelldaten:** Eine Structured Output vom Typ Objekt mit `orderCompleted`
-  (boolean), `callerName` (string) und den Bestellpositionen anlegen. Gelesen
+  (boolean), `callerName` (string), `whatsappConsent` (siehe unten) und den
+  Bestellpositionen anlegen. Gelesen
   werden `artifact.structuredOutputs` und das ältere `analysis.structuredData`.
   Fehlt `orderCompleted`, gilt die Bestellung als nicht abgeschlossen.
 
@@ -164,6 +174,92 @@ Vapi schickt den End-of-Call-Report standardmässig **genau einmal**
 (`server.backoffPlan.maxRetries` ist 0). War der Dienst in dem Moment nicht
 erreichbar, ist der Anruf verloren. Für den echten Betrieb deshalb über die
 Vapi-API einen `backoffPlan` setzen.
+
+## Zustimmung, STOP und Löschfrist
+
+### Warum
+
+WhatsApp verlangt, dass jemand zugestimmt hat, von diesem Betrieb Nachrichten zu
+bekommen, und dass der Betrieb dabei beim Namen genannt wird
+([Meta: Opt-in](https://developers.facebook.com/documentation/business-messaging/whatsapp/getting-opt-in)).
+Ein Anruf allein ist keine Zustimmung, am Telefon einholen darf man sie. Wer Nein
+sagt oder STOP schreibt, darf nichts mehr bekommen, egal auf welchem Weg der Wunsch
+kam ([WhatsApp Business Policy](https://whatsappbusiness.com/policy/)).
+
+### Wie der Agent fragt
+
+**Am Anfang des Gesprächs**, nicht am Ende: Die Nachricht ist für Anrufe gedacht, die
+abbrechen, und dann ist es für die Frage zu spät. Vorschlag für die Begrüssung:
+
+> Guten Tag, hier ist der digitale Assistent von {Betrieb}. Das Gespräch wird
+> aufgezeichnet und automatisch ausgewertet. Falls wir unterbrochen werden: Dürfen wir
+> Ihnen dazu von {Betrieb} eine WhatsApp auf diese Nummer schicken?
+
+Den Satz zur Aufzeichnung an das anpassen, was in Vapi wirklich eingeschaltet ist.
+Für den Prompt des Agenten:
+
+```
+Stelle die WhatsApp-Frage genau einmal, direkt nach der Begrüssung. Nenne dabei den
+Betrieb. Dränge nicht. Bei Nein oder einer unklaren Antwort fährst du ohne Kommentar
+mit der Bestellung fort. Sage nie, dass eine WhatsApp kommt.
+```
+
+In der Structured Output das Feld `whatsappConsent` (string, enum `yes`, `no`,
+`not_asked`) mit dieser Beschreibung anlegen:
+
+```
+"yes" nur, wenn der Anrufer die Frage nach WhatsApp-Nachrichten klar bejaht hat.
+"no", wenn er sie verneint hat. In allen anderen Fällen "not_asked".
+```
+
+### Was der Dienst daraus macht
+
+| Stand der Nummer | Anrufer | Betreiber |
+|---|---|---|
+| zugestimmt | WhatsApp | Meldung |
+| nicht gefragt, unklar oder Nein | nichts | Rückruf-Bitte |
+| STOP | nie mehr etwas | Rückruf-Bitte |
+
+- Gespeichert wird pro Nummer, was gilt, seit wann und woher (Anruf-ID,
+  Nachrichten-ID oder Notiz). Ein Ja gilt auch für spätere Anrufe, bis zur Löschfrist.
+- Ein Nein am Telefon kann beim nächsten Anruf ein Ja werden. **STOP nicht:** Ein vom
+  Agenten verstandenes Ja hebt es nie auf. Das kann nur die Person selbst mit START oder
+  der Betreiber von Hand.
+- Als STOP gelten eine Nachricht, die mit «Stop» oder «Stopp» beginnt, und kurze
+  Nachrichten mit «abmelden», «abbestellen», «unsubscribe» usw. Der Betreiber bekommt
+  sie wie jede Antwort, mit Vermerk. Auch die Sperren von Twilio und WhatsApp selbst
+  (`OptOutType`, Fehler 21610 und 63050) werden übernommen.
+- Eine automatische Bestätigung schickt der Dienst nicht.
+
+Wer auf Papier oder am Telefon zustimmt oder sich abmeldet, wird von Hand eingetragen:
+
+```bash
+npm run consent -- show  +41791234567
+npm run consent -- grant +41791234567 --note "Formular vom 3.2.2027"
+npm run consent -- block +41791234567
+```
+
+### Löschfrist
+
+Beim Start und danach täglich löscht der Server Anrufe, Kundenantworten, Kunden und am
+Telefon oder per WhatsApp gegebene Zustimmungen, die älter sind als
+`DATA_RETENTION_DAYS`. **Das ist endgültig.** Es bleiben:
+
+- STOP-Nummern, sonst könnte der Dienst den Wunsch nicht mehr einhalten,
+- von Hand eingetragene Zustimmungen, denn sie sind der Nachweis,
+- Anrufe, zu denen noch eine Nachricht offen ist.
+
+Sicherungskopien der Datenbank, Twilio, Vapi und WhatsApp auf dem Handy des Betreibers
+haben eigene Fristen. Sie sind dort einzustellen.
+
+### Vor dem ersten echten Kunden zu klären
+
+- **Alkohol:** WhatsApp erlaubt Nachrichten zum Verkauf von Alkohol nur in einer Liste
+  von Ländern. Die Schweiz stand am 27.12.2026 nicht darauf. Für einen Getränkehändler
+  oder ein Restaurant zuerst mit Twilio oder Meta klären, ob der Einsatz zulässig ist.
+- **Datenschutzerklärung:** WhatsApp verlangt eine veröffentlichte. Darin gehören der
+  Telefonassistent, die Aufzeichnung, WhatsApp, Twilio, Vapi und die Löschfrist.
+- Die Texte hier sind keine Rechtsberatung.
 
 ## WhatsApp testen, bevor die Vorlagen freigegeben sind
 
@@ -175,6 +271,10 @@ schickt deshalb den fertigen Text statt einer Vorlage.
 2. Den Sandbox-Block aus `.env.example` übernehmen, `OWNER_PHONE` auf die eigene
    Nummer setzen.
 3. `npm run send-test -- --to +41…`
+
+Eine Zustimmung muss dafür niemand eintragen: Wer den Join-Code schickt, hat
+zugestimmt. STOP gilt auch hier. START hebt es bei uns wieder auf, für die Sandbox selbst kann
+ein neuer Join-Code nötig sein.
 
 Für den ganzen Weg zusätzlich `npx ngrok http 3000` starten, die Adresse als
 `PUBLIC_BASE_URL` eintragen und in den Sandbox-Einstellungen bei «When a message
@@ -200,18 +300,21 @@ geht keine einzige Nachricht raus — das ist der lange Pol beim Setup.
 Im Twilio Content Template Builder anlegen, Sprache `de`, zur WhatsApp-Freigabe
 einreichen. Jedes Template liefert eine Content SID (`HX…`) für die `.env`.
 
-**1. `verpasster_anruf_de`** → `TWILIO_CONTENT_SID_CUSTOMER_MISSED_CALL`
+> **Nur diese Fassung einreichen** (Stand 27.12.2026). Frühere Fassungen nannten den
+> Betrieb nicht, luden zum Bestellen ein und haben andere Variablen. Sie passen nicht
+> mehr zum Code.
+
+**1. `anruf_unterbrochen_de`** → `TWILIO_CONTENT_SID_CUSTOMER_MISSED_CALL`
 ```
-Guten Tag, wir haben Ihren Anruf leider verpasst. Möchten Sie Ihre Bestellung
-schnell per WhatsApp aufgeben? Antworten Sie einfach direkt hier – wir kümmern
-uns darum. Ihre Referenz: {{1}}. Vielen Dank!
+Guten Tag, hier ist {{1}}. Ihr Anruf um {{2}} Uhr wurde unterbrochen. Sollen wir Sie zurückrufen? Antworten Sie mit JA. Referenz: {{3}}. Mit STOP erhalten Sie keine Nachrichten mehr von uns.
 ```
 
 **2. `bestellung_unvollstaendig_de`** → `TWILIO_CONTENT_SID_CUSTOMER_INCOMPLETE_ORDER`
 ```
-Guten Tag, Ihre Bestellung mit der Referenz {{1}} ist noch nicht abgeschlossen.
-Antworten Sie hier, um sie fertigzustellen. Vielen Dank!
+Guten Tag, hier ist {{1}}. Ihre Bestellung im Anruf um {{2}} Uhr ist nicht vollständig bei uns angekommen. Sollen wir Sie dazu zurückrufen? Antworten Sie mit JA. Referenz: {{3}}. Mit STOP erhalten Sie keine Nachrichten mehr von uns.
 ```
+
+Beispielwerte für die Freigabe: Name des Betriebs, `14:32`, `R-7F3K`.
 
 **3. `owner_verlorene_bestellung_de`** → `TWILIO_CONTENT_SID_OWNER_LOST_ORDER`
 ```
@@ -223,12 +326,15 @@ Referenz: {{4}}
 Zeit: {{5}} Uhr
 ```
 
-**4. `owner_whatsapp_unzustellbar_de`** → `TWILIO_CONTENT_SID_OWNER_UNDELIVERABLE`
+**4. `owner_rueckruf_noetig_de`** → `TWILIO_CONTENT_SID_OWNER_UNDELIVERABLE`
 ```
-⚠️ WhatsApp nicht zustellbar
+⚠️ Rückruf nötig
 Nummer: {{1}}
-Referenz: {{2}}
-Fehler: {{3}}
+Name: {{2}}
+Grund: {{3}}
+Referenz: {{4}}
+Zeit: {{5}} Uhr
+Keine WhatsApp an den Kunden: {{6}}
 Bitte den Kunden manuell zurückrufen.
 ```
 
@@ -242,15 +348,8 @@ Nachricht: {{4}}
 Bitte beim Kunden melden.
 ```
 
-Templates 2–5 sind klar *Utility*. Template 1 kann als *Marketing* eingestuft
-werden, weil es zu einer neuen Bestellung einlädt. Falls das stört, diese
-Variante zusätzlich einreichen — sie bindet die Nachricht an ein konkretes
-Ereignis statt an ein Angebot:
-
-```
-Guten Tag, Ihr Anruf bei uns um {{1}} Uhr ist leider abgebrochen. Antworten Sie
-direkt hier, um Ihre Bestellung aufzunehmen. Ihre Referenz: {{2}}. Vielen Dank!
-```
+Alle als *Utility* einreichen. Die Kundentexte beziehen sich auf den Anruf des Kunden
+und bieten nichts an. Meta entscheidet trotzdem selbst über die Kategorie.
 
 Die Reihenfolge der Variablen muss zu `src/core/messages.ts` passen — die Tests
 dort prüfen sie.
@@ -279,8 +378,8 @@ Unsere Nachrichten bitten um eine Antwort, aber hinter der Absendernummer liegt
 kein Handy, auf dem sie jemand sähe. Deshalb in der Twilio-Konsole beim
 WhatsApp-Sender als Webhook für eingehende Nachrichten
 `<PUBLIC_BASE_URL>/webhooks/twilio/reply` (POST) eintragen. Jede Antwort wird
-gespeichert und an den Owner weitergeleitet, die Recovery wird `resumed`. Der Text
-wird nicht interpretiert, eine automatische Antwort gibt es nicht. Bilder und
+gespeichert und an den Owner weitergeleitet, die Recovery wird `resumed`. Vom
+Text werden nur STOP und START ausgewertet, eine automatische Antwort gibt es nicht. Bilder und
 Sprachnachrichten werden nur gezählt; ansehen kann man sie in der Twilio-Konsole.
 
 Beide Routen prüfen `X-Twilio-Signature`. Kommt im Log «rejected», passen
@@ -302,7 +401,7 @@ Nachricht nachweislich nicht an, gilt sie nicht.
 | Klasse | Beispiele | Recovery-Status | Antwort an Vapi |
 |---|---|---|---|
 | transient | 429, 5xx, Timeout, Netzfehler | bleibt `pending` | `503`, Retry erwünscht |
-| permanent | Nummer nicht bei WhatsApp, Template nicht frei, 401 | wird `closed` | `200`, Retry zwecklos |
+| permanent | Nummer nicht bei WhatsApp (auch die meisten Festnetznummern), Template nicht frei, 401 | wird `closed` | `200`, Retry zwecklos |
 
 Transiente Fehler werden im Adapter bis zu dreimal kurz hintereinander wiederholt.
 Reicht das nicht, versucht es der Server selbst weiter, nach 1, 2, 4, 8 und dann
@@ -325,6 +424,7 @@ src/
     types.ts                # Domain-Typen + Ports (Clock, Logger)
     messages.ts             # deutsche Templates, reine Funktionen
     phone.ts                # E.164-Normalisierung
+    consent.ts              # wer angeschrieben werden darf, STOP-Erkennung
     recovery-id.ts          # "R-7F3K"-Generator
     recovery-service.ts     # decide() pur + handle(), retryDue(), recordDelivery()
     reply-service.ts        # Kundenantworten speichern und weiterleiten
@@ -376,6 +476,11 @@ call_recoveries
   owner_alert ("due" | "sent" | "failed"),
   delivery_status ("sent" | "delivered" | "read" | "failed"), delivery_updated_at,
   repeat_of (Referenz der Nachricht, die der Anrufer schon hatte)
+
+contact_consents
+  phone (PK, bewusst ohne Bezug zu customers: STOP überlebt das Löschen),
+  state ("granted" | "declined" | "withdrawn"),
+  source ("call" | "whatsapp" | "provider" | "manual"), reference, changed_at
 
 customer_replies
   message_id (PK), phone, recovery_id, text, media_count, received_at,

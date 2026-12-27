@@ -15,24 +15,32 @@ import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import type { Database as DatabaseHandle } from 'better-sqlite3';
 
+import {
+  applyConsentChange,
+  type ConsentSource,
+  type ConsentState,
+  type ContactConsent,
+} from '../../core/consent.js';
 import { applyDeliveryReport } from '../../core/delivery.js';
 import type {
   CallRecovery,
   Customer,
   CustomerReply,
   DeliveryStatus,
+  FailureCode,
   OwnerAlertState,
   RecoveryReason,
   RecoveryStatus,
 } from '../../core/types.js';
-import type { MessagingFailureCode } from '../messaging/messaging-port.js';
 import {
   RecoveryIdConflictError,
   type CallRecoveryRepo,
   type CreateRecoveryInput,
   type CreateRecoveryResult,
   type CustomerRepo,
+  type ConsentRepo,
   type PersistencePort,
+  type PurgeResult,
   type ReplyRepo,
   type UpsertCustomerInput,
 } from './persistence-port.js';
@@ -101,6 +109,20 @@ CREATE INDEX idx_customer_replies_forward_state ON customer_replies(forward_stat
   `
 ALTER TABLE call_recoveries ADD COLUMN repeat_of TEXT REFERENCES call_recoveries(recovery_id);
 `,
+  `
+-- Keyed by phone, not by customer: a STOP must survive deleting the customer.
+CREATE TABLE contact_consents (
+  phone       TEXT PRIMARY KEY,
+  state       TEXT NOT NULL CHECK (state IN ('granted', 'declined', 'withdrawn')),
+  source      TEXT NOT NULL CHECK (source IN ('call', 'whatsapp', 'provider', 'manual')),
+  reference   TEXT,
+  changed_at  TEXT NOT NULL
+);
+
+-- Deleting a recovery looks up who refers to it.
+CREATE INDEX idx_call_recoveries_repeat_of ON call_recoveries(repeat_of);
+CREATE INDEX idx_customer_replies_recovery ON customer_replies(recovery_id);
+`,
 ];
 
 function migrate(db: DatabaseHandle): void {
@@ -122,7 +144,8 @@ function migrate(db: DatabaseHandle): void {
 }
 
 /** A recovery that still owes the customer a message or the owner an alert. */
-const OWES_MESSAGE = `(status = 'pending' OR owner_alert = 'due')`;
+// COALESCE, so that it is never NULL and can be negated.
+const OWES_MESSAGE = `(status = 'pending' OR COALESCE(owner_alert, '') = 'due')`;
 const UNLOCKED = `(locked_until IS NULL OR locked_until <= @now)`;
 
 type CustomerRow = {
@@ -142,7 +165,7 @@ type RecoveryRow = {
   created_at: string;
   notified_at: string | null;
   call_ended_at: string | null;
-  failure_code: MessagingFailureCode | null;
+  failure_code: FailureCode | null;
   attempts: number;
   next_attempt_at: string | null;
   locked_until: string | null;
@@ -239,6 +262,8 @@ export class SqlitePersistence implements PersistencePort {
     // default in SQLite and has to be enabled per connection.
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
+    // Overwrite deleted rows, so that "deleted" also holds for the file itself.
+    this.db.pragma('secure_delete = ON');
     migrate(this.db);
   }
 
@@ -523,6 +548,79 @@ export class SqlitePersistence implements PersistencePort {
       if (result.changes === 0) throw new Error(`Unknown reply: ${messageId}`);
     },
   };
+
+  readonly consents: ConsentRepo = {
+    find: async (phone) => this.findConsent(phone),
+
+    apply: async (change) =>
+      this.db
+        .transaction(() => {
+          const next = applyConsentChange(this.findConsent(change.phone), change);
+          if (!next) return false;
+          this.db
+            .prepare(
+              `INSERT OR REPLACE INTO contact_consents (phone, state, source, reference, changed_at)
+               VALUES (@phone, @state, @source, @reference, @changedAt)`,
+            )
+            .run(next);
+          return true;
+        })
+        .immediate(),
+  };
+
+  async purge(cutoff: string): Promise<PurgeResult> {
+    const result = this.db
+      .transaction((): PurgeResult => {
+        const run = (sql: string) => this.db.prepare<[{ cutoff: string }]>(sql).run({ cutoff }).changes;
+
+        const replies = run(
+          `DELETE FROM customer_replies WHERE received_at < @cutoff AND forward_state != 'due'`,
+        );
+
+        // A repeat call quotes an earlier recovery, which stays as long as the
+        // repeat does. A later reply merely loses the reference.
+        const purgeable = `created_at < @cutoff AND NOT ${OWES_MESSAGE}`;
+        const doomed = `SELECT recovery_id FROM call_recoveries WHERE ${purgeable}
+          AND recovery_id NOT IN (
+            SELECT repeat_of FROM call_recoveries
+            WHERE repeat_of IS NOT NULL AND NOT (${purgeable}))`;
+        run(`UPDATE customer_replies SET recovery_id = NULL WHERE recovery_id IN (${doomed})`);
+        const recoveries = run(`DELETE FROM call_recoveries WHERE recovery_id IN (${doomed})`);
+
+        const customers = run(
+          `DELETE FROM customers WHERE created_at < @cutoff
+             AND id NOT IN (SELECT customer_id FROM call_recoveries)`,
+        );
+        const consents = run(
+          `DELETE FROM contact_consents
+           WHERE changed_at < @cutoff AND state != 'withdrawn' AND source != 'manual'`,
+        );
+        return { recoveries, replies, customers, consents };
+      })
+      .immediate();
+
+    // The write-ahead log would otherwise keep the old rows for a while.
+    this.db.pragma('wal_checkpoint(TRUNCATE)');
+    return result;
+  }
+
+  private findConsent(phone: string): ContactConsent | null {
+    const row = this.db
+      .prepare<
+        [string],
+        {
+          phone: string;
+          state: ConsentState;
+          source: ConsentSource;
+          reference: string | null;
+          changed_at: string;
+        }
+      >('SELECT * FROM contact_consents WHERE phone = ?')
+      .get(phone);
+    if (!row) return null;
+    const { changed_at: changedAt, ...rest } = row;
+    return { ...rest, changedAt };
+  }
 
   private findRecovery(recoveryId: string): CallRecovery | null {
     const row = this.db

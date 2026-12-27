@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   END_OF_CALL_TYPE,
+  deriveConsent,
   deriveOrderCompleted,
   extractPartialOrder,
   mapVapiWebhook,
@@ -221,5 +222,24 @@ describe('extractPartialOrder', () => {
   it('passes non-objects through untouched', () => {
     expect(extractPartialOrder('2 Harassen')).toBe('2 Harassen');
     expect(extractPartialOrder(undefined)).toBeUndefined();
+  });
+});
+
+describe('deriveConsent', () => {
+  it('takes only a clear answer', () => {
+    for (const value of ['yes', 'Ja', true]) expect(deriveConsent({ whatsappConsent: value })).toBe('yes');
+    for (const value of ['no', 'Nein ']) expect(deriveConsent({ whatsappConsent: value })).toBe('no');
+    for (const value of ['not_asked', '', false, null, 1]) {
+      expect(deriveConsent({ whatsappConsent: value })).toBeUndefined();
+    }
+    expect(deriveConsent(undefined)).toBeUndefined();
+  });
+
+  it('reaches the event, and does not count as order content', () => {
+    const result = mapVapiWebhook(
+      payload({ analysis: { structuredData: { orderCompleted: false, whatsappConsent: 'yes' } } }),
+    );
+    expect(result).toMatchObject({ status: 'mapped', event: { whatsappConsent: 'yes' } });
+    if (result.status === 'mapped') expect(result.event.partialOrder).toEqual({});
   });
 });

@@ -76,6 +76,12 @@ export function createApp(config: AppConfig = loadConfigOrExit()): App {
     ownerPhone: config.ownerPhone,
     timeZone: config.timeZone,
     customerCooldownMs: config.customerCooldownMinutes * 60_000,
+    businessName: config.businessName,
+    contactRules: {
+      // Sandbox recipients opted in by sending the join code.
+      requireConsent: !config.twilio?.sandboxFreeform,
+      allowedPhonePrefixes: config.allowedPhonePrefixes,
+    },
     logger,
   });
 

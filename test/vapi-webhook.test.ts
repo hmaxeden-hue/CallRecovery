@@ -30,6 +30,8 @@ const config: AppConfig = {
   port: 3000,
   timeZone: 'Europe/Zurich',
   customerCooldownMinutes: 60,
+  businessName: 'Testbetrieb',
+  allowedPhonePrefixes: ['+41'],
 };
 
 function body(overrides: Record<string, unknown> = {}) {
@@ -77,6 +79,8 @@ describe('POST /webhooks/vapi', () => {
       ownerPhone: config.ownerPhone,
       timeZone: config.timeZone,
       customerCooldownMs: 60 * 60_000,
+      businessName: 'Getränke Muster',
+      contactRules: { requireConsent: false, allowedPhonePrefixes: ['+41'] },
     });
 
     http = new Hono().route(VAPI_WEBHOOK_PATH, createVapiWebhookRoute({ service, config }));

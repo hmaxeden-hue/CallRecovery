@@ -6,9 +6,10 @@
  * it. Replies are stored first and forwarded second, and an unforwarded one is
  * retried — a reply is the order we set out to save.
  *
- * The text is passed on as is, never interpreted.
+ * The text is passed on as is. Only STOP and START are interpreted.
  */
 
+import { consentKeyword } from './consent.js';
 import {
   LEASE_MS,
   MAX_OWNER_ALERT_AGE_MS,
@@ -31,6 +32,8 @@ export type IncomingReply = {
   text: string;
   /** Pictures, voice messages and other files that came along. */
   mediaCount: number;
+  /** The provider itself treated this message as an opt-out. */
+  providerOptOut?: boolean;
 };
 
 export type ReplyResult =
@@ -63,6 +66,12 @@ export class ReplyService {
     }
 
     const { persistence, now } = this.deps;
+    const receivedAt = now();
+    const keyword = incoming.providerOptOut ? 'stop' : consentKeyword(incoming.text);
+
+    // Before anything else can fail or return early.
+    if (keyword === 'stop') await this.changeConsent(incoming.messageId, phone, 'withdrawn');
+
     const recovery = await persistence.recoveries.findLatestByPhone(phone);
 
     // An owner answering our alert must not get their own words back. During
@@ -72,7 +81,6 @@ export class ReplyService {
     }
 
     // Strangers are forwarded too: whoever writes to this number wants something.
-    const receivedAt = now();
     const reply: CustomerReply = {
       messageId: incoming.messageId,
       phone,
@@ -87,10 +95,30 @@ export class ReplyService {
     };
 
     if (!(await persistence.replies.create(reply))) return { outcome: 'duplicate' };
-    if (recovery) await persistence.recoveries.markResumed(recovery.recoveryId);
+    // After the duplicate check: a repeated old START must not undo a new STOP.
+    if (keyword === 'start') await this.changeConsent(incoming.messageId, phone, 'granted');
+
+    // A STOP is an answer, but not one that continues the order.
+    if (recovery && keyword !== 'stop') await persistence.recoveries.markResumed(recovery.recoveryId);
 
     const forwarded = await this.forward(reply);
     return { outcome: forwarded ? 'forwarded' : 'forward_failed', recoveryId: reply.recoveryId };
+  }
+
+  private async changeConsent(
+    messageId: string,
+    phone: string,
+    state: 'granted' | 'withdrawn',
+  ): Promise<void> {
+    await this.deps.persistence.consents.apply({
+      phone,
+      state,
+      source: 'whatsapp',
+      reference: messageId,
+      changedAt: this.deps.now(),
+      liftsWithdrawal: state === 'granted',
+    });
+    this.logger.info('consent changed by message', { messageId, state });
   }
 
   /** Forwards replies the owner has not received yet. Meant for a timer. */
@@ -111,12 +139,14 @@ export class ReplyService {
   private async forward(reply: CustomerReply): Promise<boolean> {
     const { persistence, messaging, ownerPhone } = this.deps;
     const customer = await persistence.customers.findByPhone(reply.phone);
+    const consent = await persistence.consents.find(reply.phone);
     const context = {
       phone: reply.phone,
       name: customer?.name ?? null,
       recoveryId: reply.recoveryId,
       text: reply.text,
       mediaCount: reply.mediaCount,
+      optedOut: consent?.state === 'withdrawn',
     };
 
     try {

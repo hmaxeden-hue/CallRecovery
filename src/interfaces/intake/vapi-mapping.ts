@@ -144,7 +144,13 @@ export function deriveOrderCompleted(analysis: unknown): boolean {
  * present" and tell the customer their order is incomplete when the agent
  * captured nothing at all.
  */
-const CONTROL_KEYS = new Set(['orderCompleted', 'callerName', 'customerName', 'name']);
+const CONTROL_KEYS = new Set([
+  'orderCompleted',
+  'whatsappConsent',
+  'callerName',
+  'customerName',
+  'name',
+]);
 
 export function extractPartialOrder(structuredData: unknown): unknown {
   const record = asRecord(structuredData);
@@ -152,6 +158,24 @@ export function extractPartialOrder(structuredData: unknown): unknown {
 
   const entries = Object.entries(record).filter(([key]) => !CONTROL_KEYS.has(key));
   return Object.fromEntries(entries);
+}
+
+/**
+ * The answer to "may we write to you on WhatsApp?".
+ *
+ * `false` is not read as a "no": extraction fills in `false` when the question
+ * never came up, and that must not cancel a consent given earlier. A clear
+ * refusal is the string "no".
+ */
+export function deriveConsent(structuredData: unknown): 'yes' | 'no' | undefined {
+  const value = asRecord(structuredData)?.['whatsappConsent'];
+  if (value === true) return 'yes';
+  if (typeof value !== 'string') return undefined;
+
+  const answer = value.trim().toLowerCase();
+  if (['yes', 'ja', 'true'].includes(answer)) return 'yes';
+  if (['no', 'nein'].includes(answer)) return 'no';
+  return undefined;
 }
 
 function deriveCallerName(
@@ -201,6 +225,7 @@ export function mapVapiWebhook(payload: unknown): VapiMappingResult {
 
   const structuredData = collectStructuredData(message);
   const callerName = deriveCallerName(message, structuredData);
+  const whatsappConsent = deriveConsent(structuredData);
   const partialOrder =
     structuredData === undefined ? undefined : extractPartialOrder(structuredData);
 
@@ -215,6 +240,7 @@ export function mapVapiWebhook(payload: unknown): VapiMappingResult {
       endedReason: message.endedReason ?? 'unknown',
       orderCompleted: deriveOrderCompleted({ ...message.analysis, structuredData }),
       ...(callerName ? { callerName } : {}),
+      ...(whatsappConsent ? { whatsappConsent } : {}),
       ...(partialOrder !== undefined ? { partialOrder } : {}),
     },
   };

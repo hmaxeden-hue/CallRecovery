@@ -22,6 +22,7 @@ import {
   type MessageTemplate,
   type OwnerMessageContext,
 } from './messages.js';
+import { contactBlock, type ContactBlock, type ContactRules } from './consent.js';
 import {
   LEASE_MS,
   MAX_CUSTOMER_MESSAGE_AGE_MS,
@@ -39,7 +40,6 @@ import {
 import {
   classifyMessagingError,
   type MessagingAdapter,
-  type MessagingFailureCode,
 } from '../interfaces/messaging/messaging-port.js';
 import {
   silentLogger,
@@ -48,6 +48,7 @@ import {
   type Customer,
   type DeliveryReportResult,
   type DeliveryStatus,
+  type FailureCode,
   type HandleResult,
   type IncomingCallEvent,
   type Logger,
@@ -122,6 +123,9 @@ export type RecoveryServiceDeps = {
    * 0 turns the cooldown off.
    */
   customerCooldownMs: number;
+  /** Introduces us to the customer. */
+  businessName: string;
+  contactRules: ContactRules;
   logger?: Logger;
 };
 
@@ -135,6 +139,7 @@ export class RecoveryService {
   }
 
   async handle(event: IncomingCallEvent): Promise<HandleResult> {
+    await this.recordSpokenConsent(event);
     const decision = decide(event);
 
     if (decision.action === 'skip') {
@@ -174,6 +179,25 @@ export class RecoveryService {
     return this.notify(claimed, customer, true);
   }
 
+  /** Also for completed orders: whoever agreed today may be cut off tomorrow. */
+  private async recordSpokenConsent(event: IncomingCallEvent): Promise<void> {
+    const phone = normalizePhone(event.fromPhone);
+    if (!event.whatsappConsent || phone === null) return;
+
+    const applied = await this.deps.persistence.consents.apply({
+      phone,
+      state: event.whatsappConsent === 'yes' ? 'granted' : 'declined',
+      source: 'call',
+      reference: event.callId,
+      changedAt: event.endedAt,
+    });
+    this.logger.info('spoken consent received', {
+      callId: event.callId,
+      answer: event.whatsappConsent,
+      applied,
+    });
+  }
+
   /**
    * Finishes whatever is still owed: customer messages that failed temporarily
    * and owner alerts that did not get through. Meant to be called on a timer.
@@ -197,12 +221,7 @@ export class RecoveryService {
         if (recovery.status !== 'pending') {
           await this.alertOwner(recovery, customer);
         } else if (isOlderThan(recovery.createdAt, this.deps.now(), MAX_CUSTOMER_MESSAGE_AGE_MS)) {
-          await this.rejectAndAlertOwner(
-            recovery,
-            customer,
-            recovery.failureCode ?? 'unknown',
-            'gave up after repeated temporary failures',
-          );
+          await this.closeAndAlertOwner(recovery, customer, recovery.failureCode ?? 'unknown');
         } else {
           await this.notify(recovery, customer, true);
         }
@@ -225,7 +244,7 @@ export class RecoveryService {
     recoveryId: string;
     channel: 'customer' | 'owner';
     status: DeliveryStatus;
-    failureCode?: MessagingFailureCode;
+    failureCode?: FailureCode;
   }): Promise<DeliveryReportResult> {
     const { recoveryId, channel, status } = report;
     const failureCode = status === 'failed' ? (report.failureCode ?? 'unknown') : null;
@@ -256,11 +275,29 @@ export class RecoveryService {
     const customer = await this.deps.persistence.customers.findById(recovery.customerId);
     if (!customer) throw new Error(`Customer ${recovery.customerId} not found`);
 
+    if (failureCode) await this.noteProviderOptOut(customer.phone, failureCode, recoveryId);
+
     return {
       outcome: 'undeliverable',
       code: recovery.failureCode ?? 'unknown',
       ownerNotified: await this.alertOwner(recovery, customer),
     };
+  }
+
+  /** WhatsApp has its own unsubscribe button, which we only learn of this way. */
+  private async noteProviderOptOut(
+    phone: string,
+    code: FailureCode,
+    recoveryId: string,
+  ): Promise<void> {
+    if (code !== 'recipient_opted_out') return;
+    await this.deps.persistence.consents.apply({
+      phone,
+      state: 'withdrawn',
+      source: 'provider',
+      reference: recoveryId,
+      changedAt: this.deps.now(),
+    });
   }
 
   private claim(recoveryId: string): Promise<CallRecovery | null> {
@@ -278,7 +315,21 @@ export class RecoveryService {
     retriedPending: boolean,
   ): Promise<HandleResult> {
     const { recoveryId, callId, reason } = recovery;
-    const customerContext = { reason, recoveryId };
+    const customerContext = {
+      reason,
+      recoveryId,
+      businessName: this.deps.businessName,
+      at: recovery.callEndedAt ?? recovery.createdAt,
+      timeZone: this.deps.timeZone,
+    };
+
+    // Right before sending, not on arrival: a STOP may come in between retries.
+    const block = contactBlock(
+      customer.phone,
+      await this.deps.persistence.consents.find(customer.phone),
+      this.deps.contactRules,
+    );
+    if (block) return this.settleOwnerOnly(recovery, customer, block);
 
     // Checked here rather than on arrival, so it also covers several calls that
     // piled up during an outage and are now sent one after the other.
@@ -316,7 +367,9 @@ export class RecoveryService {
       // Permanently unreachable — most often a number without WhatsApp. Nobody
       // will retry this, so a human has to take over, and can only do that if
       // they hear about it.
-      return this.rejectAndAlertOwner(recovery, customer, code, message);
+      await this.noteProviderOptOut(customer.phone, code, recoveryId);
+      const ownerNotified = await this.closeAndAlertOwner(recovery, customer, code);
+      return { outcome: 'send_rejected', recoveryId, code, ownerNotified, error: message };
     }
 
     // Recorded before the owner is told: a crash from here on must not make the
@@ -353,6 +406,15 @@ export class RecoveryService {
     });
 
     return { outcome: 'notified', recoveryId, reason, retriedPending, ownerNotified };
+  }
+
+  private async settleOwnerOnly(
+    recovery: CallRecovery,
+    customer: Customer,
+    block: ContactBlock,
+  ): Promise<HandleResult> {
+    const ownerNotified = await this.closeAndAlertOwner(recovery, customer, block);
+    return { outcome: 'owner_only', recoveryId: recovery.recoveryId, block, ownerNotified };
   }
 
   private async findRecentMessage(customer: Customer): Promise<CallRecovery | null> {
@@ -401,18 +463,17 @@ export class RecoveryService {
   }
 
   /**
-   * Closes a recovery whose customer cannot be reached and tells the owner to
-   * call back by hand.
+   * Closes a recovery whose customer cannot or must not be messaged and tells
+   * the owner to call back by hand.
    *
    * The recovery is closed rather than left pending: `pending` means "still
    * owes the customer a message", and this one never will.
    */
-  private async rejectAndAlertOwner(
+  private async closeAndAlertOwner(
     recovery: CallRecovery,
     customer: Customer,
-    code: MessagingFailureCode,
-    error: string,
-  ): Promise<HandleResult> {
+    code: FailureCode,
+  ): Promise<boolean> {
     await this.deps.persistence.recoveries.markUndeliverable(recovery.recoveryId, {
       failureCode: code,
       lockedUntil: addMs(this.deps.now(), LEASE_MS),
@@ -420,20 +481,14 @@ export class RecoveryService {
 
     const ownerNotified = await this.alertOwner({ ...recovery, failureCode: code }, customer);
 
-    this.logger.warn('recovery closed as undeliverable', {
+    this.logger.info('recovery closed, owner asked to call back', {
       callId: recovery.callId,
       recoveryId: recovery.recoveryId,
       code,
       ownerNotified,
     });
 
-    return {
-      outcome: 'send_rejected',
-      recoveryId: recovery.recoveryId,
-      code,
-      ownerNotified,
-      error,
-    };
+    return ownerNotified;
   }
 
   /**
@@ -481,18 +536,14 @@ export class RecoveryService {
     recovery: CallRecovery,
     customer: Customer,
   ): { body: string; template: MessageTemplate } {
+    const context = this.ownerContext(recovery, customer);
     if (recovery.repeatOf !== null) {
-      const context = this.ownerContext(recovery, customer);
       return { body: ownerMessage(context), template: ownerTemplate(context) };
     }
-    const context = {
-      phone: customer.phone,
-      recoveryId: recovery.recoveryId,
-      code: recovery.failureCode ?? ('unknown' as const),
-    };
+    const undeliverable = { ...context, code: recovery.failureCode ?? ('unknown' as const) };
     return {
-      body: ownerUndeliverableMessage(context),
-      template: ownerUndeliverableTemplate(context),
+      body: ownerUndeliverableMessage(undeliverable),
+      template: ownerUndeliverableTemplate(undeliverable),
     };
   }
 

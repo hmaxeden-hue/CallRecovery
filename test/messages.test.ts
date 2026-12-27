@@ -15,30 +15,46 @@ import {
   reasonLabel,
   type MessageTemplate,
 } from '../src/core/messages.js';
-import type { MessagingFailureCode } from '../src/interfaces/messaging/messaging-port.js';
+import type { FailureCode } from '../src/core/types.js';
 
 const TZ = 'Europe/Zurich';
 
+const customer = {
+  recoveryId: 'R-7F3K',
+  businessName: 'Getränke Muster',
+  at: '2026-08-09T12:32:00.000Z',
+  timeZone: TZ,
+};
+
+const undeliverable = {
+  phone: '+41791234567',
+  name: 'Meier',
+  reason: 'missed_call' as const,
+  recoveryId: 'R-7F3K',
+  at: '2026-08-09T12:32:00.000Z',
+  timeZone: TZ,
+};
+
 describe('customerMessage', () => {
   it('renders the missed-call text with the reference', () => {
-    expect(customerMessage({ reason: 'missed_call', recoveryId: 'R-7F3K' })).toBe(
-      'Guten Tag, wir haben Ihren Anruf leider verpasst. ' +
-        'Möchten Sie Ihre Bestellung schnell per WhatsApp aufgeben? ' +
-        'Antworten Sie einfach direkt hier – wir kümmern uns darum. ' +
-        'Ihre Referenz: R-7F3K. Vielen Dank!',
+    expect(customerMessage({ reason: 'missed_call', ...customer })).toBe(
+      'Guten Tag, hier ist Getränke Muster. Ihr Anruf um 14:32 Uhr wurde unterbrochen. ' +
+        'Sollen wir Sie zurückrufen? Antworten Sie mit JA. Referenz: R-7F3K. ' +
+        'Mit STOP erhalten Sie keine Nachrichten mehr von uns.',
     );
   });
 
   it('renders the incomplete-order text with the reference', () => {
-    expect(customerMessage({ reason: 'incomplete_order', recoveryId: 'R-9QB2' })).toBe(
-      'Guten Tag, Ihre Bestellung mit der Referenz R-9QB2 ist noch nicht abgeschlossen. ' +
-        'Antworten Sie hier, um sie fertigzustellen. Vielen Dank!',
+    expect(customerMessage({ reason: 'incomplete_order', ...customer })).toBe(
+      'Guten Tag, hier ist Getränke Muster. Ihre Bestellung im Anruf um 14:32 Uhr ist nicht ' +
+        'vollständig bei uns angekommen. Sollen wir Sie dazu zurückrufen? Antworten Sie mit JA. ' +
+        'Referenz: R-7F3K. Mit STOP erhalten Sie keine Nachrichten mehr von uns.',
     );
   });
 
   it('uses the Sie form and no emoji, for both reasons', () => {
     for (const reason of ['missed_call', 'incomplete_order'] as const) {
-      const text = customerMessage({ reason, recoveryId: 'R-7F3K' });
+      const text = customerMessage({ reason, ...customer });
       expect(text).toMatch(/\bSie\b/);
       expect(text).not.toMatch(/\bdu\b|\bDu\b|\bdein/i);
       expect(text).not.toMatch(/\p{Extended_Pictographic}/u);
@@ -46,14 +62,14 @@ describe('customerMessage', () => {
   });
 
   it('never addresses the customer by name', () => {
-    const text = customerMessage({ reason: 'incomplete_order', recoveryId: 'R-7F3K' });
+    const text = customerMessage({ reason: 'incomplete_order', ...customer });
     expect(text).not.toMatch(/Herr|Frau/);
     expect(text.startsWith('Guten Tag,')).toBe(true);
   });
 
   it('never ends on a variable — WhatsApp rejects such templates', () => {
     for (const reason of ['missed_call', 'incomplete_order'] as const) {
-      expect(customerMessage({ reason, recoveryId: 'R-7F3K' }).endsWith('R-7F3K')).toBe(false);
+      expect(customerMessage({ reason, ...customer }).endsWith('R-7F3K')).toBe(false);
     }
   });
 });
@@ -94,22 +110,24 @@ describe('ownerMessage', () => {
 describe('ownerUndeliverableMessage', () => {
   it('says what failed and what to do about it', () => {
     expect(
-      ownerUndeliverableMessage({
-        phone: '+41791234567',
-        recoveryId: 'R-7F3K',
-        code: 'not_on_whatsapp',
-      }),
+      ownerUndeliverableMessage({ ...undeliverable, code: 'not_on_whatsapp' }),
     ).toBe(
-      '⚠️ WhatsApp nicht zustellbar\n' +
+      '⚠️ Rückruf nötig\n' +
         'Nummer: +41791234567\n' +
+        'Name: Meier\n' +
+        'Grund: Verpasster Anruf\n' +
         'Referenz: R-7F3K\n' +
-        'Fehler: Nummer nicht bei WhatsApp registriert\n' +
+        'Zeit: 14:32 Uhr\n' +
+        'Keine WhatsApp an den Kunden: Nummer nicht bei WhatsApp registriert\n' +
         'Bitte den Kunden manuell zurückrufen.',
     );
   });
 
   it('has a German label for every failure code', () => {
-    const codes: MessagingFailureCode[] = [
+    const codes: FailureCode[] = [
+      'no_consent',
+      'recipient_opted_out',
+      'country_not_allowed',
       'invalid_number',
       'not_on_whatsapp',
       'template_rejected',
@@ -138,12 +156,12 @@ describe('templates', () => {
   };
 
   it('picks the template that matches the reason', () => {
-    expect(customerTemplate({ reason: 'missed_call', recoveryId: 'R-7F3K' })).toEqual({
+    expect(customerTemplate({ reason: 'missed_call', ...customer })).toEqual({
       key: 'customer_missed_call',
       language: 'de',
-      variables: ['R-7F3K'],
+      variables: ['Getränke Muster', '14:32', 'R-7F3K'],
     });
-    expect(customerTemplate({ reason: 'incomplete_order', recoveryId: 'R-7F3K' }).key).toBe(
+    expect(customerTemplate({ reason: 'incomplete_order', ...customer }).key).toBe(
       'customer_incomplete_order',
     );
   });
@@ -158,15 +176,18 @@ describe('templates', () => {
 
   it('fills the undeliverable template', () => {
     expect(
-      ownerUndeliverableTemplate({
-        phone: '+41791234567',
-        recoveryId: 'R-7F3K',
-        code: 'invalid_number',
-      }),
+      ownerUndeliverableTemplate({ ...undeliverable, code: 'invalid_number' }),
     ).toEqual({
       key: 'owner_undeliverable',
       language: 'de',
-      variables: ['+41791234567', 'R-7F3K', 'Ungültige Rufnummer'],
+      variables: [
+        '+41791234567',
+        'Meier',
+        'Verpasster Anruf',
+        'R-7F3K',
+        '14:32',
+        'Ungültige Rufnummer',
+      ],
     });
   });
 
@@ -178,25 +199,17 @@ describe('templates', () => {
   it('keeps every template variable present in the rendered text', () => {
     const pairs: Array<[MessageTemplate, string]> = [
       [
-        customerTemplate({ reason: 'missed_call', recoveryId: 'R-7F3K' }),
-        customerMessage({ reason: 'missed_call', recoveryId: 'R-7F3K' }),
+        customerTemplate({ reason: 'missed_call', ...customer }),
+        customerMessage({ reason: 'missed_call', ...customer }),
       ],
       [
-        customerTemplate({ reason: 'incomplete_order', recoveryId: 'R-7F3K' }),
-        customerMessage({ reason: 'incomplete_order', recoveryId: 'R-7F3K' }),
+        customerTemplate({ reason: 'incomplete_order', ...customer }),
+        customerMessage({ reason: 'incomplete_order', ...customer }),
       ],
       [ownerTemplate(ownerContext), ownerMessage(ownerContext)],
       [
-        ownerUndeliverableTemplate({
-          phone: '+41791234567',
-          recoveryId: 'R-7F3K',
-          code: 'not_on_whatsapp',
-        }),
-        ownerUndeliverableMessage({
-          phone: '+41791234567',
-          recoveryId: 'R-7F3K',
-          code: 'not_on_whatsapp',
-        }),
+        ownerUndeliverableTemplate({ ...undeliverable, code: 'not_on_whatsapp' }),
+        ownerUndeliverableMessage({ ...undeliverable, code: 'not_on_whatsapp' }),
       ],
     ];
 
@@ -218,9 +231,9 @@ describe('templates', () => {
 
   it('never puts a newline into a variable — WhatsApp rejects those', () => {
     const templates = [
-      customerTemplate({ reason: 'missed_call', recoveryId: 'R-7F3K' }),
+      customerTemplate({ reason: 'missed_call', ...customer }),
       ownerTemplate(ownerContext),
-      ownerUndeliverableTemplate({ phone: '+41791234567', recoveryId: 'R-7F3K', code: 'unknown' }),
+      ownerUndeliverableTemplate({ ...undeliverable, code: 'unknown' }),
     ];
 
     for (const template of templates) {
@@ -228,6 +241,16 @@ describe('templates', () => {
         expect(variable).not.toMatch(/[\n\r\t]/);
       }
     }
+  });
+});
+
+describe('ownerReplyMessage', () => {
+  it('tells the owner when the number is blocked from now on', () => {
+    const reply = { phone: '+41791234567', name: null, recoveryId: null, text: 'STOP', mediaCount: 0 };
+    expect(ownerReplyMessage({ ...reply, optedOut: true })).toContain(
+      'Nachricht: STOP (bekommt keine WhatsApp mehr)',
+    );
+    expect(ownerReplyMessage(reply)).toContain('Nachricht: STOP\n');
   });
 });
 

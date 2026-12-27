@@ -9,6 +9,7 @@
 
 import { randomUUID } from 'node:crypto';
 
+import { applyConsentChange, type ContactConsent } from '../../core/consent.js';
 import { applyDeliveryReport } from '../../core/delivery.js';
 import type { CallRecovery, Customer, CustomerReply } from '../../core/types.js';
 import {
@@ -17,7 +18,9 @@ import {
   type CreateRecoveryInput,
   type CreateRecoveryResult,
   type CustomerRepo,
+  type ConsentRepo,
   type PersistencePort,
+  type PurgeResult,
   type ReplyRepo,
   type UpsertCustomerInput,
 } from './persistence-port.js';
@@ -26,6 +29,7 @@ export class InMemoryPersistence implements PersistencePort {
   private readonly customersByPhone = new Map<string, Customer>();
   private readonly recoveriesById = new Map<string, CallRecovery>();
   private readonly repliesById = new Map<string, CustomerReply>();
+  private readonly consentsByPhone = new Map<string, ContactConsent>();
   private readonly recoveryIdByCallId = new Map<string, string>();
 
   constructor(private readonly now: () => string = () => new Date().toISOString()) {}
@@ -255,6 +259,60 @@ export class InMemoryPersistence implements PersistencePort {
     },
   };
 
+  readonly consents: ConsentRepo = {
+    find: async (phone) => {
+      const consent = this.consentsByPhone.get(phone);
+      return consent ? { ...consent } : null;
+    },
+
+    apply: async (change) => {
+      const next = applyConsentChange(this.consentsByPhone.get(change.phone) ?? null, change);
+      if (next) this.consentsByPhone.set(change.phone, next);
+      return next !== null;
+    },
+  };
+
+  async purge(cutoff: string): Promise<PurgeResult> {
+    const result: PurgeResult = { recoveries: 0, replies: 0, customers: 0, consents: 0 };
+
+    for (const [id, reply] of this.repliesById) {
+      if (reply.receivedAt >= cutoff || reply.forwardState === 'due') continue;
+      this.repliesById.delete(id);
+      result.replies += 1;
+    }
+
+    const all = this.listRecoveries();
+    for (const recovery of all) {
+      const isQuoted = all.some(
+        (other) => other.repeatOf === recovery.recoveryId && !isPurgeable(other, cutoff),
+      );
+      if (!isPurgeable(recovery, cutoff) || isQuoted) continue;
+      this.recoveriesById.delete(recovery.recoveryId);
+      this.recoveryIdByCallId.delete(recovery.callId);
+      for (const [id, reply] of this.repliesById) {
+        if (reply.recoveryId === recovery.recoveryId) {
+          this.repliesById.set(id, { ...reply, recoveryId: null });
+        }
+      }
+      result.recoveries += 1;
+    }
+
+    const remaining = new Set(this.listRecoveries().map((recovery) => recovery.customerId));
+    for (const [phone, customer] of this.customersByPhone) {
+      if (customer.createdAt >= cutoff || remaining.has(customer.id)) continue;
+      this.customersByPhone.delete(phone);
+      result.customers += 1;
+    }
+
+    for (const [phone, consent] of this.consentsByPhone) {
+      if (consent.changedAt >= cutoff || consent.state === 'withdrawn') continue;
+      if (consent.source === 'manual') continue;
+      this.consentsByPhone.delete(phone);
+      result.consents += 1;
+    }
+    return result;
+  }
+
   private require(recoveryId: string): CallRecovery {
     const recovery = this.recoveriesById.get(recoveryId);
     if (!recovery) throw new Error(`Unknown recovery id: ${recoveryId}`);
@@ -281,6 +339,10 @@ export class InMemoryPersistence implements PersistencePort {
   listCustomers(): Customer[] {
     return [...this.customersByPhone.values()].map((customer) => ({ ...customer }));
   }
+}
+
+function isPurgeable(recovery: CallRecovery, cutoff: string): boolean {
+  return recovery.createdAt < cutoff && !owesMessage(recovery);
 }
 
 function owesMessage(recovery: CallRecovery): boolean {

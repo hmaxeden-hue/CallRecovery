@@ -51,6 +51,8 @@ export function createTwilioReplyRoute(deps: TwilioReplyWebhookDeps): Hono {
         fromPhone: from.replace(/^whatsapp:/, ''),
         text: params.get('Body') ?? '',
         mediaCount: Number(params.get('NumMedia') ?? 0) || 0,
+        // Present when Twilio's own opt-out handling recognised a keyword.
+        providerOptOut: params.get('OptOutType') === 'STOP',
       });
       logger.info('customer reply processed', { messageId, outcome: result.outcome });
     } catch (error) {

@@ -64,6 +64,8 @@ describe.each<[string, () => Persistence]>([
       ownerPhone: '+41790000000',
       timeZone: 'Europe/Zurich',
       customerCooldownMs: 60 * 60_000,
+      businessName: 'Getränke Muster',
+      contactRules: { requireConsent: false, allowedPhonePrefixes: ['+41'] },
     });
   });
 
@@ -290,6 +292,8 @@ describe.each<[string, () => Persistence]>([
         ownerPhone: '+41790000000',
         timeZone: 'Europe/Zurich',
         customerCooldownMs: 0,
+        businessName: 'Getränke Muster',
+        contactRules: { requireConsent: false, allowedPhonePrefixes: ['+41'] },
       });
       await off.handle(event);
       expect(await off.handle({ ...event, callId: 'call-2' })).toMatchObject({ outcome: 'notified' });

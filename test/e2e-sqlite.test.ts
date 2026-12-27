@@ -57,6 +57,8 @@ describe('end-to-end on SQLite', () => {
       ownerPhone: OWNER_PHONE,
       timeZone: 'Europe/Zurich',
       customerCooldownMs: 60 * 60_000,
+      businessName: 'Getränke Muster',
+      contactRules: { requireConsent: false, allowedPhonePrefixes: ['+41'] },
     });
   });
 
@@ -82,8 +84,8 @@ describe('end-to-end on SQLite', () => {
 
     expect(output).toHaveLength(2);
     expect(output[0]).toContain('channel=customer to=+41791234567 ref=R-7F3K');
-    expect(output[0]).toContain('template=customer_missed_call lang=de {{1}}=R-7F3K');
-    expect(output[0]).toContain('wir haben Ihren Anruf leider verpasst');
+    expect(output[0]).toContain('template=customer_missed_call lang=de {{1}}=Getränke Muster {{2}}=14:32 {{3}}=R-7F3K');
+    expect(output[0]).toContain('Ihr Anruf um 14:32 Uhr wurde unterbrochen');
     expect(output[1]).toContain(`channel=owner to=${OWNER_PHONE}`);
     expect(output[1]).toContain('template=owner_lost_order');
     expect(output[1]).toContain('Name: Meier');
@@ -110,6 +112,8 @@ describe('end-to-end on SQLite', () => {
       ownerPhone: OWNER_PHONE,
       timeZone: 'Europe/Zurich',
       customerCooldownMs: 60 * 60_000,
+      businessName: 'Getränke Muster',
+      contactRules: { requireConsent: false, allowedPhonePrefixes: ['+41'] },
     });
 
     const result = await failing.handle(callEvent({ callId: 'undeliverable-1' }));
@@ -156,6 +160,8 @@ describe('end-to-end on SQLite', () => {
       ownerPhone: OWNER_PHONE,
       timeZone: 'Europe/Zurich',
       customerCooldownMs: 60 * 60_000,
+      businessName: 'Getränke Muster',
+      contactRules: { requireConsent: false, allowedPhonePrefixes: ['+41'] },
     });
 
     const result = await restarted.handle(callEvent());
